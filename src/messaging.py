@@ -1,32 +1,55 @@
-import discord
+import asyncio
 import logging
-from collections import defaultdict
+
+import aiohttp
+import discord
+
+import health
 
 logger = logging.getLogger('discord.timer.utils')
 
-user_disconnected_count = defaultdict(int)
+# Problems on discord's side or with our connection. These say nothing about the user's setup and are not counted.
+TRANSIENT_ERRORS = (discord.DiscordServerError, aiohttp.ClientError, asyncio.TimeoutError)
+
+# Problems with the destination the user configured (deleted channel, bot kicked, missing permissions, DMs closed).
+DELIVERY_ERRORS = (discord.Forbidden, discord.NotFound, discord.HTTPException, discord.InvalidData, ValueError)
 
 
-async def get_channel(user, bot):
-    """Get a discord channel for a specific user."""
-    emergency_dm = False
+def describe_error(error: Exception) -> str:
+    if isinstance(error, discord.HTTPException):
+        return f"{error.status} {error.text or type(error).__name__} (code {error.code})"
+    return f"{type(error).__name__}: {error}"
+
+
+def dm_fallback_warning(user) -> str:
+    return (
+        "### WARNING\n"
+        f"<@{user.user_id}>, timer-bot could not reach you through your callback channel but only through DMs. "
+        f"Please use `/callback` to set up a callback channel in a server and ensure you are on a server with timer-bot. "
+        f"Otherwise you might eventually no longer be reachable."
+    )
+
+
+async def check_callback_channel(bot, user) -> tuple[bool | None, str | None]:
+    """Check whether timer-bot can post in the callback channel of a user without sending anything.
+    Returns (True, None) if it works, (False, problem) if it is broken and (None, None) if it can not be told."""
     try:
         channel = await bot.fetch_channel(int(user.callback_channel_id))
-    except (discord.errors.Forbidden, discord.errors.NotFound, discord.errors.HTTPException,
-            discord.errors.InvalidData):
-        try:
-            discord_user = await bot.fetch_user(int(user.user_id))
-            channel = await discord_user.create_dm()
-            emergency_dm = True
-        except Exception as e:
-            logger.warning(f"Failed to get channel or open DM channel for user {user}: {e}", exc_info=True)
-            return None
-
+    except TRANSIENT_ERRORS:
+        return None, None
     except Exception as e:
-        logger.warning(f"Failed to get channel for user {user}: {e}", exc_info=True)
-        return None
+        return False, describe_error(e)
 
-    return channel, emergency_dm
+    guild = getattr(channel, "guild", None)
+    me = getattr(guild, "me", None)
+    if me is None:
+        return None, None  # DM channel or uncached guild, only an actual message can tell
+
+    permissions = channel.permissions_for(me)
+    can_send = permissions.send_messages_in_threads if isinstance(channel, discord.Thread) else permissions.send_messages
+    if permissions.view_channel and can_send:
+        return True, None
+    return False, "timer-bot is missing the View Channel or Send Messages permission"
 
 
 async def send_background_message(bot, user, message, identifier="<no identifier>", quiet=False):
@@ -34,47 +57,42 @@ async def send_background_message(bot, user, message, identifier="<no identifier
     Returns true if successful
     """
 
-    user_channel, is_emergency_dm = await get_channel(user, bot)
-
-    if user_channel is None:
-        if not quiet:
-            logger.info(
-                f"Sending message to {user} failed (no channel).\n"
-                f"Recipient Identifier: {identifier}\n"
-                f"Message: {message}"
-            )
-        user_disconnected_count[user] += 1
-        return False
-
+    # Try the callback channel first
     try:
-        if is_emergency_dm:
-            await user_channel.send(
-                "### WARNING\n"
-                f"<@{user.user_id}>, timer-bot could not reach you through your callback channel but only through DMs."
-                f"Please use `/callback` to set up a callback channel in a server and ensure you are on a server with timer-bot."
-                f"Otherwise you might eventually no longer be reachable."
-            )
-        await user_channel.send(message)
-
-    except (discord.errors.Forbidden, discord.errors.NotFound, discord.errors.HTTPException,
-            discord.errors.InvalidData):
-        if not quiet:
-            logger.info(
-                f"Sending message to {user} failed (discord permissions).\n"
-                f"Recipient Identifier: {identifier}\n"
-                f"Message: {message}"
-            )
-        user_disconnected_count[user] += 1
+        channel = await bot.fetch_channel(int(user.callback_channel_id))
+        await channel.send(message)
+    except TRANSIENT_ERRORS as e:
+        logger.warning(f"Sending message to {user} failed on discord's side ({describe_error(e)}), not counted.")
         return False
     except Exception as e:
+        callback_error = e
+        if not isinstance(e, DELIVERY_ERRORS):
+            logger.warning(f"Sending message to {user} failed with an unexpected exception: {e}", exc_info=True)
+    else:
+        health.record_discord_success(user)
+        return True
+
+    # Fall back to DMs, this also covers channels that exist but where timer-bot is not allowed to write
+    try:
+        discord_user = await bot.fetch_user(int(user.user_id))
+        dm_channel = await discord_user.create_dm()
+        await dm_channel.send(dm_fallback_warning(user))
+        await dm_channel.send(message)
+    except TRANSIENT_ERRORS as e:
+        logger.warning(f"Sending DM to {user} failed on discord's side ({describe_error(e)}), not counted.")
+        return False
+    except Exception as e:
+        if not isinstance(e, DELIVERY_ERRORS):
+            logger.warning(f"Sending DM to {user} failed with an unexpected exception: {e}", exc_info=True)
+        error = f"callback channel: {describe_error(callback_error)}; DM: {describe_error(e)}"
         if not quiet:
-            logger.warning(
-                f"Sending message to {user} failed (unknown exception).\n"
+            logger.info(
+                f"Sending message to {user} failed ({error}).\n"
                 f"Recipient Identifier: {identifier}\n"
-                f"Message: {message}", exc_info=True
+                f"Message: {message}"
             )
-        user_disconnected_count[user] += 1
+        health.record_discord_failure(user, error)
         return False
     else:
-        user_disconnected_count[user] = 0
+        health.record_discord_success(user, via_dm=True, error=f"callback channel: {describe_error(callback_error)}")
         return True

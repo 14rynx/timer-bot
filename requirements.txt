@@ -1,5 +1,5 @@
 discord
 peewee
-preston @ git+https://github.com/14rynx/Preston@async2
+preston-async>=5.0.0,<6
 psycopg2-binary
 python-dateutil

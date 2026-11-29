@@ -11,12 +11,14 @@ from discord.ext import commands
 from io import BytesIO
 from preston import Preston
 
+import mailer
 from actions.esi import esi_permission_warning, channel_warning, handle_structure_error, updated_channel_warning
-from actions.esi import send_foreground_warning
+from actions.esi import send_foreground_warning, authenticate_character, TokenRejected
 from actions.structure import structure_info_text
+from mailer import eve_mail_pings
 from messaging import send_background_message
-from models import User, Challenge, Character, initialize_database
-from relay import notification_pings, status_pings, no_auth_pings, cleanup_old_notifications
+from models import User, Challenge, Character, initialize_database, delete_character, delete_user
+from relay import notification_pings, status_pings, no_auth_pings, cleanup_old_notifications, discord_probes
 from webserver import webserver
 
 # Configure the logger
@@ -37,14 +39,25 @@ async def refresh_token_callback(preston):
         character.save()
 
 
-base_preston = Preston(
+esi_config = dict(
     user_agent="Structure timer discord bot by <larynx.austrene@gmail.com>",
     client_id=os.environ["CCP_CLIENT_ID"],
     client_secret=os.environ["CCP_SECRET_KEY"],
     callback_url=os.environ["CCP_REDIRECT_URI"],
+    timeout=6,
+)
+
+base_preston = Preston(
     scope="esi-corporations.read_structures.v1 esi-characters.read_notifications.v1 esi-universe.read_structures.v1",
     refresh_token_callback=refresh_token_callback,
-    timeout=6,
+    **esi_config,
+)
+
+# Separate preston for the hoster's mailer character, which needs a different scope and stores its token elsewhere
+mail_preston = Preston(
+    scope=mailer.MAIL_SCOPE,
+    refresh_token_callback=mailer.store_mailer_token,
+    **esi_config,
 )
 
 # Setup Discord
@@ -86,8 +99,22 @@ def command_error_handler(func):
     return wrapper
 
 
+def is_admin(interaction: Interaction) -> bool:
+    return int(interaction.user.id) == int(os.environ["ADMIN"])
+
+
+background_tasks_started = False
+
+
 @bot.event
 async def on_ready():
+    # on_ready is called again after every reconnect, but the background tasks must only be started once
+    global background_tasks_started
+    if background_tasks_started:
+        logger.info(f"on_ready() reconnected as {bot.user}.")
+        return
+    background_tasks_started = True
+
     # Setup Lock for actions
     action_lock = asyncio.Lock()
 
@@ -95,7 +122,9 @@ async def on_ready():
     notification_pings.start(action_lock, base_preston, bot)
     status_pings.start(action_lock, base_preston, bot)
     cleanup_old_notifications.start(action_lock)
-    webserver.start(bot, base_preston)
+    discord_probes.start(bot)
+    eve_mail_pings.start(mail_preston)
+    webserver.start(bot, base_preston, mail_preston)
 
     logger.info(f"on_ready() logged in as {bot.user} (ID: {bot.user.id})")
     try:
@@ -200,16 +229,13 @@ async def characters(interaction: Interaction):
     if user:
         for character in user.characters:
             try:
-                authed_preston = await base_preston.authenticate_from_token(character.token)
-            except aiohttp.ClientResponseError as exp:
-                if exp.status == 401:
-                    await send_foreground_warning(
-                        interaction,
-                        await esi_permission_warning(character, base_preston)
-                    )
-                    continue
-                else:
-                    raise
+                authed_preston = await authenticate_character(base_preston, character)
+            except TokenRejected:
+                await send_foreground_warning(
+                    interaction,
+                    await esi_permission_warning(character, base_preston)
+                )
+                continue
 
             character_data = await authed_preston.whoami()
             character_names.append(f"- {character_data.get('character_name', 'Unknown')}")
@@ -247,14 +273,10 @@ async def revoke(interaction: Interaction, character_name: str | None = None):
             f"You did not have any authorized characters in the first place.",
             ephemeral=True
         )
+        return
 
     if character_name is None:
-        user_characters = Character.select().where(Character.user == user)
-        if user_characters:
-            for character in user_characters:
-                character.delete_instance()
-
-        user.delete_instance()
+        delete_user(user)
 
         await interaction.followup.send(f"Successfully revoked access to all your characters.", ephemeral=True)
         return
@@ -264,25 +286,25 @@ async def revoke(interaction: Interaction, character_name: str | None = None):
     except ValueError:
         try:
             result = await base_preston.post_op(
-                'post_universe_ids',
+                'PostUniverseIds',
                 path_data={},
                 post_data=[character_name]
             )
             character_id = int(max(result.get("characters"), key=lambda x: x.get("id")).get("id"))
-        except (ValueError, KeyError):
+        except (ValueError, KeyError, TypeError, aiohttp.ClientError):
             await  interaction.followup.send(
                 f"Args `{character_name}` could not be parsed or looked up.",
                 ephemeral=True
             )
             return
 
-    character = user.characters.select().where(Character.character_id == character_id).first()
+    character = user.characters.select().where(Character.character_id == str(character_id)).first()
     if character:
-        character.delete_instance()
+        delete_character(character)
         await interaction.followup.send(f"Successfully removed {character_name}.", ephemeral=True)
     else:
         await interaction.followup.send(
-            "You have no character named {character_name} linked.",
+            f"You have no character named {character_name} linked.",
             ephemeral=True
         )
 
@@ -304,20 +326,21 @@ async def info(interaction: Interaction):
     if user:
         for character in user.characters:
             try:
-                authed_preston = await base_preston.authenticate_from_token(character.token)
-            except aiohttp.ClientResponseError as exp:
-                if exp.status == 401:
-                    await send_foreground_warning(interaction, await esi_permission_warning(character, base_preston))
-                    continue
-                else:
-                    raise
+                authed_preston = await authenticate_character(base_preston, character)
+            except TokenRejected:
+                await send_foreground_warning(interaction, await esi_permission_warning(character, base_preston))
+                continue
+            except aiohttp.ClientConnectionError:
+                logger.warning(f"/info could not reach the EVE SSO for {character}")
+                await interaction.followup.send("Could not reach EVE Online, try again later.")
+                return
 
             try:
                 structure_response = await authed_preston.get_op(
                     "GetCorporationsCorporationIdStructures",
                     corporation_id=character.corporation_id,
                 )
-            except ConnectionError:
+            except (ConnectionError, aiohttp.ClientConnectionError):
                 logger.warning(f"/info got a network error got {character}")
                 await interaction.followup.send("Network error with /info command, try again later")
                 return
@@ -352,7 +375,7 @@ async def info(interaction: Interaction):
 @command_error_handler
 async def action(interaction: Interaction, text: str):
     """Admin only: send a message to all users concerning the bot."""
-    if int(interaction.user.id) != int(os.environ["ADMIN"]):
+    if not is_admin(interaction):
         # noinspection PyUnresolvedReferences
         await interaction.response.send_message("You are not authorized to perform this action.")
         return
@@ -384,7 +407,7 @@ async def action(interaction: Interaction, text: str):
 )
 @command_error_handler
 async def debug(interaction: Interaction, character_id: int):
-    if int(interaction.user.id) != int(os.environ["ADMIN"]):
+    if not is_admin(interaction):
         # noinspection PyUnresolvedReferences
         await interaction.response.send_message("You are not authorized to perform this action.", ephemeral=True)
         return
@@ -427,6 +450,62 @@ async def debug(interaction: Interaction, character_id: int):
         await interaction.followup.send(f"HTTPError: {exp.status} - {exp.message}", ephemeral=True)
     except Exception as e:
         await interaction.followup.send(f"Unhandled exception: {e}", ephemeral=True)
+
+
+@bot.tree.command(
+    name="mailer",
+    description="Admin only: Set up the character that sends EVE mails to users unreachable on discord."
+)
+@app_commands.describe(action="setup: get an authorization link, status: show the current mailer, remove: stop mailing")
+@app_commands.choices(action=[
+    app_commands.Choice(name="setup", value="setup"),
+    app_commands.Choice(name="status", value="status"),
+    app_commands.Choice(name="remove", value="remove"),
+])
+@command_error_handler
+async def mailer_command(interaction: Interaction, action: app_commands.Choice[str] | None = None):
+    if not is_admin(interaction):
+        # noinspection PyUnresolvedReferences
+        await interaction.response.send_message("You are not authorized to perform this action.", ephemeral=True)
+        return
+
+    action = action.value if action else "status"
+
+    if action == "setup":
+        link = mail_preston.get_authorize_url(mailer.create_setup_state())
+        # noinspection PyUnresolvedReferences
+        await interaction.response.send_message(
+            f"Log in with the character that should send EVE mails using this [authorization link]({link}). "
+            f"The link is valid for 30 minutes. Your application on developers.eveonline.com needs the "
+            f"`{mailer.MAIL_SCOPE}` scope.",
+            ephemeral=True,
+        )
+        return
+
+    if action == "remove":
+        mailer.remove_mailer()
+        # noinspection PyUnresolvedReferences
+        await interaction.response.send_message(
+            "Removed the mailer character, no more EVE mails will be sent.", ephemeral=True
+        )
+        return
+
+    # noinspection PyUnresolvedReferences
+    await interaction.response.defer(ephemeral=True)
+    mailer_character = mailer.get_mailer()
+    if mailer_character is None:
+        await interaction.followup.send("No mailer character set up, use `/mailer setup`.", ephemeral=True)
+        return
+
+    # The token is deliberately not refreshed here, it is only used when a mail actually has to be sent
+    last_error = f"\nLast error: {mailer_character.last_error}" if mailer_character.last_error else ""
+    await interaction.followup.send(
+        f"Mailer character: **{mailer_character.character_name}** (`{mailer_character.character_id}`)\n"
+        f"Set up: {mailer_character.created_at:%Y-%m-%d %H:%M} EVE time\n"
+        f"Users due for an EVE mail right now: {len(mailer.due_users())}"
+        f"{last_error}",
+        ephemeral=True,
+    )
 
 
 @bot.tree.command(

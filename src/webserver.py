@@ -7,16 +7,17 @@ from aiohttp import web
 from discord.ext import tasks
 from preston import Preston
 
-from models import User, Character, Challenge, Notification, db, Structure
+import health as reachability
+import mailer
+from models import User, Character, Challenge, Notification, db, Structure, UserHealth, CharacterHealth
 from actions.notification import is_structure_notification
-from messaging import user_disconnected_count
 
 # Configure the logger
 logger = logging.getLogger('discord.timer.callback')
 
 
 @tasks.loop(count=1)
-async def webserver(bot, preston: Preston):
+async def webserver(bot, preston: Preston, mail_preston: Preston):
     routes = web.RouteTableDef()
 
     @routes.get('/')
@@ -54,7 +55,12 @@ async def webserver(bot, preston: Preston):
                 "counts": {
                     "structures": structure_count,
                     "corporations": corporation_count,
+                    "users_discord_unreachable": UserHealth.select().where(
+                        UserHealth.discord_status == "unreachable").count(),
+                    "characters_esi_failing": CharacterHealth.select().where(
+                        CharacterHealth.esi_failures > 0).count(),
                 },
+                "eve_mail_enabled": mailer.get_mailer() is not None,
             })
             
             logger.debug("Health check passed")
@@ -77,6 +83,9 @@ async def webserver(bot, preston: Preston):
         code = request.query.get('code')
         state = request.query.get('state')
 
+        if mailer.consume_setup_state(state):
+            return await mailer_callback(code)
+
         # Verify the state and get the user ID
         challenge = Challenge.get_or_none(Challenge.state == state)
         if not challenge:
@@ -95,11 +104,13 @@ async def webserver(bot, preston: Preston):
         character_data = await authed_preston.whoami()
         character_id = character_data.get("character_id")
         character_name = character_data.get("character_name")
+        if not character_id:
+            return web.Response(text="Authentication failed: Could not verify the character, try again.", status=502)
 
         try:
             # Try fast affiliation API
             corporation_id = (await preston.post_op(
-                'post_characters_affiliation',
+                'PostCharactersAffiliation',
                 path_data={},
                 post_data=[character_id]
             ))[0].get("corporation_id")
@@ -116,13 +127,18 @@ async def webserver(bot, preston: Preston):
         if not user:
             return web.Response(text=f"Error: User does not exist!", status=400)
 
+        # Look up by character only, so a character that was linked to a different discord user moves over
         character, created = Character.get_or_create(
-            character_id=character_id, user=user,
-            defaults={"token": authed_preston.refresh_token, "corporation_id": corporation_id}
+            character_id=character_id,
+            defaults={"user": user, "token": authed_preston.refresh_token, "corporation_id": corporation_id}
         )
+        if not created and character.user_id != user.user_id:
+            logger.info(f"Moving {character} to {user}.")
+        character.user = user
         character.corporation_id = corporation_id
         character.token = authed_preston.refresh_token
         character.save()
+        reachability.record_esi_success(character, force=True)
 
         # Mark old notifications as skipped
         notifications = await authed_preston.get_op(
@@ -152,22 +168,36 @@ async def webserver(bot, preston: Preston):
 
     @routes.get('/unreachable')
     async def unreachable(request):
-        """Return list of user IDs who currently have no valid channel."""
-        users_data = []
-        for u, count in user_disconnected_count.items():
-            user_id = getattr(u, "user_id", u)
-            if not user_id:
-                continue
+        """Users which currently have a problem: what is down (discord / eve), since when and when it last worked.
+        Only reads the database so it stays fast."""
+        try:
+            return web.json_response(reachability.problem_report())
+        except Exception as e:
+            logger.error(f"/unreachable failed: {e}", exc_info=True)
+            return web.json_response({"error": "could not build report"}, status=503)
 
-            users_data.append({
-                "user_id": str(user_id),
-                "attempts": count,
-            })
+    async def mailer_callback(code):
+        """Second half of /mailer setup: store the character that sends EVE mails."""
+        try:
+            authed_preston = await mail_preston.authenticate(code)
+        except Exception as e:
+            logger.warning(f"Failed to verify mailer token: {e}")
+            return web.Response(text="Authentication failed!", status=403)
 
-        return web.json_response({
-            "count": len(users_data),
-            "users": users_data
-        })
+        character_data = await authed_preston.whoami()
+        if not character_data.get("character_id"):
+            return web.Response(text="Authentication failed: Could not verify the character, try again.", status=502)
+        if not mailer.has_mail_scope(character_data):
+            return web.Response(
+                text=f"The token is missing the {mailer.MAIL_SCOPE} scope. "
+                     f"Add it to your application on developers.eveonline.com and run /mailer setup again.",
+                status=400,
+            )
+
+        mailer.set_mailer(character_data["character_id"], character_data.get("character_name"),
+                          authed_preston.refresh_token)
+        logger.info(f"Set up {character_data.get('character_name')} as mailer character.")
+        return web.Response(text=f"{character_data.get('character_name')} will now send EVE mails to unreachable users.")
 
     app = web.Application()
     app.add_routes(routes)

@@ -1,13 +1,17 @@
 import aiohttp
+import asyncio
 import collections
 import logging
+import os
 from datetime import datetime, time, timedelta, UTC
 from discord.ext import tasks
 
+import health
 from actions.esi import handle_auth_error, handle_structure_error, handle_notification_error
+from actions.esi import authenticate_character, TokenRejected, send_background_warning, callback_broken_warning
 from actions.notification import send_notification_message
 from actions.structure import send_structure_message
-from messaging import send_background_message
+from messaging import send_background_message, check_callback_channel
 from models import Character, User, Notification
 
 logger = logging.getLogger('discord.timer.relay')
@@ -21,6 +25,8 @@ STATUS_PHASES = 12
 
 notification_phase = -1
 status_phase = -1
+
+DISCORD_PROBE_HOURS = float(os.getenv("DISCORD_PROBE_HOURS", "6"))
 
 
 def is_server_downtime_now(extended=False):
@@ -65,8 +71,8 @@ async def notification_pings(action_lock, preston, bot):
     async for character in schedule_characters(action_lock, notification_phase, NOTIFICATION_PHASES):
         try:
             try:
-                authed_preston = await preston.authenticate_from_token(character.token)
-            except aiohttp.ClientResponseError as exp:
+                authed_preston = await authenticate_character(preston, character)
+            except TokenRejected as exp:
                 await handle_auth_error(character, bot, character.user, preston, exp)
                 continue
             try:
@@ -110,8 +116,8 @@ async def status_pings(action_lock, preston, bot):
     async for character in schedule_characters(action_lock, status_phase, STATUS_PHASES):
         try:
             try:
-                authed_preston = await preston.authenticate_from_token(character.token)
-            except aiohttp.ClientResponseError as exp:
+                authed_preston = await authenticate_character(preston, character)
+            except TokenRejected as exp:
                 await handle_auth_error(character, bot, character.user, preston, exp)
                 continue
             try:
@@ -169,5 +175,28 @@ async def cleanup_old_notifications(action_lock):
             threshold = datetime.now(UTC) - timedelta(days=2)
             deleted = Notification.delete().where(Notification.timestamp < threshold).execute()
             logger.debug(f"cleanup_old_notifications() deleted {deleted} old notifications older than 2 days.")
+            orphans = health.cleanup_orphans()
+            if orphans:
+                logger.info(f"cleanup_old_notifications() removed reachability data of {orphans} deleted users / characters.")
         except Exception as e:
             logger.error(f"cleanup_old_notifications() unhandled exception: {e}", exc_info=True)
+
+
+@tasks.loop(hours=DISCORD_PROBE_HOURS)
+async def discord_probes(bot):
+    """Periodically check that every user's callback channel still works, so broken setups are noticed even when
+    there is nothing to notify about. Broken channels get a warning, which falls back to DMs and records whether
+    the user can be reached at all."""
+    try:
+        for user in list(User.select()):
+            try:
+                works, problem = await check_callback_channel(bot, user)
+                if works is True:
+                    health.record_discord_success(user)
+                elif works is False:
+                    await send_background_warning(bot, user, await callback_broken_warning(user, problem), quiet=True)
+            except Exception as e:
+                logger.error(f"discord_probes() failed for {user}: {e}", exc_info=True)
+            await asyncio.sleep(0.5)  # Spread the requests out, this is not urgent
+    except Exception as e:
+        logger.error(f"discord_probes() unhandled exception: {e}", exc_info=True)

@@ -90,11 +90,46 @@ TLDR: Create an env file and fill it in with the CCP and Discord info, then run 
       docker compose up -d
     ``` 
 
-7. You can now invite the bot to your server and continue like the public instance.
+7. **Optional**: Let timer-bot send EVE mails to users that can no longer be reached on discord (e.g. the bot got
+   kicked or the callback channel was deleted) while their ESI tokens still work.
+    - Add the `esi-mail.send_mail.v1` scope to your application on the [Eve Online Developers Page](https://developers.eveonline.com/).
+    - Run `/mailer setup` in discord with your `ADMIN` account and log in with the character that should send the mails.
+      `/mailer status` shows the mailer character and the last error (e.g. a revoked token), `/mailer remove` stops the mails.
+      The mailer token is only refreshed when a mail is actually sent.
+    - A user gets mailed once discord failed for `EVE_MAIL_AFTER_HOURS` (default 12), at most every
+      `EVE_MAIL_INTERVAL_HOURS` (default 72) and at most `EVE_MAIL_MAX_PER_INCIDENT` (default 3) times until they are reachable again.
+      Set `EVE_MAIL_CONTACT` to add your contact info to the mails.
+
+   Users that are unreachable on both discord and ESI are considered abandoned: their characters are deleted after
+   `ABANDON_AFTER_ATTEMPTS` (default 100) attempts. If more than half of all users fail at once, timer-bot assumes a
+   configuration problem or an outage and neither mails nor deletes anyone. `/unreachable` lists what is down for whom.
+
+8. You can now invite the bot to your server and continue like the public instance.
    You should be able to get an invite link from the discord admin panel, or you can fill in the blank in this one
    ```
    https://discord.com/oauth2/authorize?client_id=<YOUR_CLIENT_ID_GOES_HERE>&permissions=3072&scope=bot
    ```
+
+## Development
+
+### Running the tests
+The tests run the bot code against a temporary SQLite database with fake discord and ESI objects, so they need no
+tokens, no network and never touch a configured PostgreSQL database.
+
+```shell
+pip install -r requirements-dev.txt
+pytest
+```
+
+| File                        | Covers                                                                              |
+|-----------------------------|-------------------------------------------------------------------------------------|
+| `tests/test_messaging.py`   | Delivery to the callback channel, DM fallback, failure counting, channel checks     |
+| `tests/test_esi.py`         | Token refreshing and access token reuse, rejected tokens, deleting abandoned setups |
+| `tests/test_health.py`      | The `/unreachable` report, mass failure guard, cleanup of stale tracking data       |
+| `tests/test_mailer.py`      | When EVE mails are sent and to whom, intervals and limits, mailer token problems    |
+| `tests/test_webserver.py`   | The `/unreachable`, `/health` and mailer `/callback/` endpoints                     |
+
+Shared fakes live in `tests/fakes.py`, the database setup in `tests/conftest.py`.
 
 # Public Instance Terms of Service and Data Protection Rules
 ## Terms of Service
@@ -103,7 +138,8 @@ By using the public instance Timer-Bot via the invite link you are agreeing to t
 In timer bot, the following mechanisms are used to notify users of data transmission problems: 
   - In case of a connectivity problem with EvE ESI, you will be notified via discord.
   - If there is an issue with the set up discord channel, timer-bot will attempt using private messages and warn you. 
-  - If that is not possible you will show up in the public endpoint [timer.synthesis-w.space/unreachable](https://timer.synthesis-w.space/unreachable). 
+  - If that is not possible you will show up in the public endpoint [timer.synthesis-w.space/unreachable](https://timer.synthesis-w.space/unreachable), which shows your discord user id, whether discord and/or ESI is down and when each was last reached.
+  - If you can not be reached on discord but your ESI tokens still work, timer-bot may send an EVE mail to your characters.
   - If you are unreachable by both eve and discord your account will be deleted after 100 unsucessful attempts.
   - Any manual attemps at fixing your data reception are not required by Larynx Austrene and are solely your responsibility.
 - The public instance of timer-bot is primarily intended for small, independent entities in eve-online which run no or little private IT-infrastructure. You are allowed to use the service even in large corporations/alliances, but in cases where a single entity takes up significant resources, we reserve the right to exclude you from the service.

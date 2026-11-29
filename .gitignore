@@ -1,5 +1,6 @@
 .idea/
-__pychache__/
+__pycache__/
+.pytest_cache/
 .env
 letsencrypt/
 data/

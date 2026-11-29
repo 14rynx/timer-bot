@@ -1,19 +1,81 @@
 import aiohttp
 import json
 import logging
-from collections import defaultdict
+import os
 from datetime import datetime, timezone, timedelta
 from discord import Interaction
 from json import JSONDecodeError
 from preston import Preston
 
+import health
 from messaging import send_background_message
-from models import Character
+from models import Character, delete_character, delete_user
 
 # Configure the logger
 logger = logging.getLogger('discord.timer.warnings')
 
+# Characters whose token is rejected while their user can not be reached on discord are deleted after this many tries
+ABANDON_AFTER_ATTEMPTS = int(os.getenv("ABANDON_AFTER_ATTEMPTS", "100"))
+
 sent_warnings = {}
+
+
+class TokenRejected(Exception):
+    """The SSO no longer accepts the refresh token of a character (revoked, expired, character transferred, ...)."""
+
+
+# Access tokens are valid for ~20 minutes. They are kept in memory between polling cycles, so the SSO is only
+# asked for a new one once the old one ran out instead of for every request.
+# key -> (refresh_token, access_token, access_expiration)
+ACCESS_TOKEN_MARGIN = 60  # Seconds, don't start requests with a token that is about to expire
+access_token_cache: dict[str, tuple[str, str, float]] = {}
+
+
+async def refresh_preston(preston: Preston, refresh_token: str, cache_key: str | None = None) -> Preston:
+    """Get an authenticated preston for a refresh token, only contacting the SSO if no cached access token is valid.
+
+    Only call this right before making a request with the token, so tokens that are never used are never refreshed.
+
+    Preston would otherwise refresh lazily on the first request, which made a rejected token indistinguishable
+    from an error of the endpoint that was called. Refreshing here surfaces it as TokenRejected.
+    Outages (aiohttp.ClientConnectionError) and other errors are passed through, they are not the user's fault.
+    """
+    try:
+        authed_preston = await preston.authenticate_from_token(refresh_token)
+    except Exception as e:
+        raise TokenRejected(str(e)) from e  # Malformed / legacy token
+
+    cached = access_token_cache.get(cache_key) if cache_key else None
+    if cached and cached[0] == refresh_token:  # A new refresh token (e.g. after /auth) invalidates the cache
+        authed_preston.access_token, authed_preston.access_expiration = cached[1], cached[2]
+
+    try:
+        await authed_preston._try_refresh_access_token()  # No-op while the access token is still valid
+    except aiohttp.ClientResponseError as e:
+        access_token_cache.pop(cache_key, None)
+        if e.status in [400, 401]:
+            raise TokenRejected(f"SSO rejected the refresh token: {e.status} {e.message}") from e
+        raise
+
+    if cache_key and authed_preston.access_token:
+        if not cached or cached[1] != authed_preston.access_token:  # Freshly refreshed, keep a safety margin
+            authed_preston.access_expiration -= ACCESS_TOKEN_MARGIN
+        access_token_cache[cache_key] = (
+            authed_preston.refresh_token, authed_preston.access_token, authed_preston.access_expiration
+        )
+    return authed_preston
+
+
+async def authenticate_character(preston: Preston, character: Character) -> Preston:
+    """Get an authenticated preston for a character and keep track of whether its token still works.
+    Only call this right before making requests for the character."""
+    try:
+        authed_preston = await refresh_preston(preston, character.token, cache_key=str(character.character_id))
+    except TokenRejected as e:
+        health.record_esi_failure(character, str(e))
+        raise
+    health.record_esi_success(character)
+    return authed_preston
 
 
 async def send_background_warning(bot, user, warning: tuple[str, str], quiet: bool = False):
@@ -42,18 +104,21 @@ async def send_foreground_warning(interaction: Interaction, warning: tuple[str, 
 async def esi_permission_warning(character: Character, preston: Preston):
     """Send a warning to users to fix ESI permissions."""
     try:
-        character_name = await preston.get_op(
+        character_name = (await preston.get_op(
             'GetCharactersCharacterId',
             character_id=character.character_id
-        ).get("name")
+        )).get("name")
+    except (aiohttp.ClientError, ValueError, KeyError, AttributeError, JSONDecodeError):
+        character_name = None
 
+    if character_name:
         warning_text = (
             "### WARNING\n"
             f"<@{character.user.user_id}>, the following character does not have permissions to fetch data from ESI: {character_name}\n"
-            "- If you to not intend to use this character anymore, remove him with `/revoke {character_name}`.\n"
+            f"- If you to not intend to use this character anymore, remove him with `/revoke {character_name}`.\n"
             "- Otherwise re-authenticate with `/auth`."
         )
-    except (ValueError, KeyError, JSONDecodeError):
+    else:
         warning_text = (
             "### WARNING\n"
             f"<@{character.user.user_id}>, your characters do not have permissions to fetch data from ESI.\n"
@@ -92,7 +157,7 @@ async def structure_corp_warning(character: Character, authed_preston: Preston):
         "### WARNING\n"
         f"<@{character.user.user_id}>, the following character has changed corporation and can thus no "
         f"longer see structure info of the old corporation: {character_name}.\n"
-        "- If you to not intend to use this character, remove him with `/revoke {character_name}`.\n"
+        f"- If you to not intend to use this character, remove him with `/revoke {character_name}`.\n"
         "- If you want to use this character again with the new corporation, `/auth` again.\n"
         "- If you want to use this character again with the old corporation, re-join the old corporation in-game."
     )
@@ -110,7 +175,7 @@ async def structure_other_warning(character: Character, authed_preston: Preston,
         f"<@{character.user.user_id}>, the following character does not have permissions to see structure info: {character_name}\n"
         f"This is due to the following error: {error_value}\n"
         "There are no specific instructions to fix this error, so you have to try for yourself.\n"
-        "- In case you no longer need structure pings, you can remove the character with `/revoke {character_name}`.\n"
+        f"- In case you no longer need structure pings, you can remove the character with `/revoke {character_name}`.\n"
         "- Otherwise you can check if your permissions are correct with `/info`."
     )
 
@@ -143,6 +208,18 @@ async def updated_channel_warning(user, channel):
     return warning_text, log_text
 
 
+async def callback_broken_warning(user, problem: str):
+    """A warning that the callback channel was found to be broken by a background check."""
+    warning_text = (
+        "### WARNING\n"
+        f"<@{user.user_id}>, timer-bot can no longer post in your callback channel ({problem}). "
+        "Use `/callback` in a server channel where timer-bot can write, then check it with `/dryrun`."
+    )
+
+    log_text = f"callback_broken_warning for {user}"
+    return warning_text, log_text
+
+
 def get_error_text(exception: aiohttp.ClientResponseError):
     if hasattr(exception, 'message') and exception.message:
         try:
@@ -156,33 +233,38 @@ def get_error_text(exception: aiohttp.ClientResponseError):
         return ""
 
 
-character_double_disconnected_count = defaultdict(int)
+async def handle_auth_error(character, bot, user, preston, exception: TokenRejected):
+    """The token of a character got rejected: Warn the user and delete the character once the setup is abandoned,
+    meaning the user can not be reached on discord either."""
+    logger.info(f"Token of {character} was rejected: {exception}")
 
+    await send_background_warning(bot, user, await esi_permission_warning(character, preston))
 
-async def handle_auth_error(character, bot, user, preston, exception: aiohttp.ClientResponseError):
-    if getattr(exception, "status", 0) in [400, 401]:
-        success = await send_background_warning(
-            bot, user,
-            await esi_permission_warning(character, preston)
+    # Use the recorded discord state instead of the result of the warning, as warnings are only sent once a day
+    if not health.is_discord_unreachable(user.user_id):
+        health.reset_abandon_attempts(character)
+        return
+
+    attempts = health.increment_abandon_attempts(character)
+    if attempts < ABANDON_AFTER_ATTEMPTS:
+        logger.debug(f"{character} is unreachable on ESI and discord ({attempts}/{ABANDON_AFTER_ATTEMPTS} attempts).")
+        return
+
+    if health.esi_mass_failure() or health.discord_mass_failure():
+        logger.error(
+            f"{character} looks abandoned, but too many users are failing at once, so this is probably a "
+            f"configuration problem or an outage. Not deleting anything."
         )
+        return
 
-        if not success:
-            character_double_disconnected_count[character.character_id] += 1
-        else:
-            character_double_disconnected_count[character.character_id] = 0
+    logger.error(
+        f"{character} can not be reached on either side (ESI & Discord) after {attempts} attempts and will be deleted."
+    )
+    delete_character(character)
 
-        if character_double_disconnected_count[character.character_id] > 100:
-            logger.error(
-                f"{character} can not be reached on either side (ESI & Discord) and will be deleted."
-            )
-            character = Character.get_or_none(character.character_id)
-            character.delete_instance()
-
-    else:
-        character_double_disconnected_count[character.character_id] = 0
-        logger.warning(
-            f"Auth for {character} encountered ClientResponseError: status={getattr(exception, 'status', None)}, message={get_error_text(exception)}"
-        )
+    if not user.characters.exists():
+        logger.error(f"{user} has no characters left and can not be reached on discord, deleting the user as well.")
+        delete_user(user)
 
 
 async def handle_structure_error(character, authed_preston, exception: aiohttp.ClientResponseError,
