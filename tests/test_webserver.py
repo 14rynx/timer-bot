@@ -42,10 +42,11 @@ def test_endpoints(monkeypatch):
             async with session.get(f"{base}/unreachable") as response:
                 data = await response.json()
                 assert response.status == 200
-                assert data["count"] == 1
+                assert data["problematic"] == 1
+                assert data["total_users"] == 1
                 assert data["users"][0]["user_id"] == "400"
                 assert data["users"][0]["state"] == "discord_down"
-                assert data["users"][0]["attempts"] == 1  # Old field kept for compatibility
+                assert data["users"][0]["discord"]["failed_attempts"] == 1
 
             async with session.get(f"{base}/health") as response:
                 data = await response.json()

@@ -101,7 +101,7 @@ TLDR: Create an env file and fill it in with the CCP and Discord info, then run 
       Set `EVE_MAIL_CONTACT` to add your contact info to the mails.
 
    Users that are unreachable on both discord and ESI are considered abandoned: their characters are deleted after
-   `ABANDON_AFTER_ATTEMPTS` (default 100) attempts. If more than half of all users fail at once, timer-bot assumes a
+   `ABANDON_AFTER_ATTEMPTS` (default 100) attempts. On instances with at least 10 users (or characters), if more than half of them fail at once, timer-bot assumes a
    configuration problem or an outage and neither mails nor deletes anyone. `/unreachable` lists what is down for whom.
 
 8. You can now invite the bot to your server and continue like the public instance.
@@ -138,7 +138,7 @@ By using the public instance Timer-Bot via the invite link you are agreeing to t
 In timer bot, the following mechanisms are used to notify users of data transmission problems: 
   - In case of a connectivity problem with EvE ESI, you will be notified via discord.
   - If there is an issue with the set up discord channel, timer-bot will attempt using private messages and warn you. 
-  - If that is not possible you will show up in the public endpoint [timer.synthesis-w.space/unreachable](https://timer.synthesis-w.space/unreachable), which shows your discord user id, whether discord and/or ESI is down and when each was last reached.
+  - If that is not possible you will show up in the public endpoint [timer.synthesis-w.space/unreachable](https://timer.synthesis-w.space/unreachable), which shows your discord user id, whether discord and/or ESI is down, the last error and when each was last reached.
   - If you can not be reached on discord but your ESI tokens still work, timer-bot may send an EVE mail to your characters.
   - If you are unreachable by both eve and discord your account will be deleted after 100 unsucessful attempts.
   - Any manual attemps at fixing your data reception are not required by Larynx Austrene and are solely your responsibility.

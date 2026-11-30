@@ -1,5 +1,5 @@
 discord
 peewee
-preston-async>=5.0.0,<6
+preston-async>=5.0.1,<6
 psycopg2-binary
 python-dateutil

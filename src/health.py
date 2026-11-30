@@ -209,29 +209,21 @@ def cleanup_orphans() -> int:
 
 # Reporting
 
-def _user_state(discord_status: str, characters_total: int, characters_failing: int) -> tuple[str, list[str]]:
+def _user_state(discord_status: str, characters_total: int, characters_failing: int) -> str:
     discord_down = discord_status == "unreachable"
     eve_down = characters_total > 0 and characters_failing == characters_total
 
-    down = []
-    if discord_down:
-        down.append("discord")
-    if eve_down:
-        down.append("eve")
-
     if discord_down and eve_down:
-        state = "abandoned"
-    elif discord_down:
-        state = "discord_down"
-    elif eve_down:
-        state = "eve_down"
-    elif characters_failing > 0:
-        state = "eve_partial"
-    elif discord_status == "dm_fallback":
-        state = "callback_channel_broken"
-    else:
-        state = "ok"
-    return state, down
+        return "abandoned"
+    if discord_down:
+        return "discord_down"
+    if eve_down:
+        return "eve_down"
+    if characters_failing > 0:
+        return "eve_partial"
+    if discord_status == "dm_fallback":
+        return "callback_channel_broken"
+    return "ok"
 
 
 STATE_ORDER = ["abandoned", "discord_down", "eve_down", "eve_partial", "callback_channel_broken"]
@@ -262,16 +254,15 @@ def problem_report() -> dict:
         characters_total = character_counts.get(user_id, 0)
         discord_status = user_health.discord_status if user_health else "unknown"
 
-        state, down = _user_state(discord_status, characters_total, len(failing))
+        state = _user_state(discord_status, characters_total, len(failing))
         if state == "ok":
             continue
 
+        latest_failure = max(failing, key=lambda c: c.esi_last_failure or datetime.min, default=None)
         last_esi_success = [c.esi_last_success for c in characters if c.esi_last_success]
         users.append({
             "user_id": user_id,
             "state": state,
-            "down": down,
-            "attempts": user_health.discord_failures if user_health else 0,  # Kept for backwards compatibility
             "discord": {
                 "status": discord_status,
                 "failed_attempts": user_health.discord_failures if user_health else 0,
@@ -280,13 +271,14 @@ def problem_report() -> dict:
                 "last_error": user_health.discord_last_error if user_health and discord_status != "ok" else None,
             },
             "eve": {
-                "status": "down" if "eve" in down else "partial" if failing else "ok",
+                "status": "ok" if not failing else "down" if len(failing) == characters_total else "partial",
                 "characters": characters_total,
                 "characters_failing": len(failing),
                 "failed_attempts": max((c.esi_failures for c in failing), default=0),
                 "failing_since": isoformat(min((c.esi_failing_since for c in failing if c.esi_failing_since),
                                                default=None)),
                 "last_reached": isoformat(max(last_esi_success, default=None)),
+                "last_error": latest_failure.esi_last_error if latest_failure else None,
             },
             "eve_mail": {
                 "last_sent": isoformat(user_health.eve_mail_last_sent) if user_health else None,
@@ -302,7 +294,8 @@ def problem_report() -> dict:
 
     return {
         "generated_at": isoformat(utcnow()),
-        "count": len(users),
+        "total_users": User.select().count(),
+        "problematic": len(users),
         "summary": summary,
         "users": users,
     }
