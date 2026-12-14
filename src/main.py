@@ -21,10 +21,16 @@ from models import User, Challenge, Character, initialize_database, delete_chara
 from relay import notification_pings, status_pings, no_auth_pings, cleanup_old_notifications, discord_probes
 from webserver import webserver
 
-# Configure the logger
+# Configure logging. The handler goes on the root logger, so output of other libraries (e.g. asyncio's "Unclosed
+# client session") gets a timestamp and level too instead of being printed bare by logging.lastResort.
+# LOG_LEVEL controls timer-bot's own loggers, LIB_LOG_LEVEL everything else (discord.py, aiohttp, asyncio, ...).
+def _level(variable: str, default: str) -> int:
+    return getattr(logging, os.getenv(variable, default).upper(), getattr(logging, default))
+
+
+discord.utils.setup_logging(level=_level("LIB_LOG_LEVEL", "WARNING"), root=True)
 logger = logging.getLogger('discord.timer')
-log_level = getattr(logging, os.getenv("LOG_LEVEL", "INFO").upper(), logging.INFO)
-logger.setLevel(log_level)
+logger.setLevel(_level("LOG_LEVEL", "INFO"))
 
 # Initialize the database
 initialize_database()
@@ -66,17 +72,21 @@ bot = commands.Bot(command_prefix='!', intents=intent)
 
 
 async def log_statistics():
-    """Log the number of users and their characters on bot startup."""
+    """Log the number of users and their characters on bot startup, the details only at debug level."""
     try:
+        users = characters_total = users_without_characters = 0
         for user in User.select():
-            if user.characters.exists():
-                character_list = ", ".join(
-                    [character.character_id for character in user.characters.select()]
-                )
-            else:
-                character_list = "No characters"
-            logger.info(
-                f"User ID: {user.user_id}, Linked Channel: {user.callback_channel_id}, Character IDs: {character_list}")
+            character_ids = [character.character_id for character in user.characters.select()]
+            users += 1
+            characters_total += len(character_ids)
+            users_without_characters += not character_ids
+            logger.debug(
+                f"User ID: {user.user_id}, Linked Channel: {user.callback_channel_id}, "
+                f"Character IDs: {', '.join(character_ids) or 'No characters'}"
+            )
+        logger.info(
+            f"{users} users with {characters_total} characters, {users_without_characters} users without characters."
+        )
 
     except Exception as e:
         logger.error(f"log_statistics() error while logging users and characters: {e}", exc_info=True)
@@ -540,4 +550,4 @@ async def dryrun(interaction: Interaction):
 
 
 if __name__ == "__main__":
-    bot.run(os.environ["DISCORD_TOKEN"])
+    bot.run(os.environ["DISCORD_TOKEN"], log_handler=None)  # Logging is already set up above

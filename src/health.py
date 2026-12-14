@@ -93,9 +93,10 @@ def record_discord_success(user, via_dm: bool = False, error: str | None = None)
         CharacterHealth.update(abandon_attempts=0).where(CharacterHealth.user_id == str(user.user_id)).execute()
 
 
-@never_raise()
-def record_discord_failure(user, error: str):
-    """Neither the callback channel nor a DM reached the user."""
+@never_raise(default=1)
+def record_discord_failure(user, error: str) -> int:
+    """Neither the callback channel nor a DM reached the user. Returns the number of failures in a row, so callers
+    can log the first one prominently and the repetitions quietly."""
     health = _user_health(user.user_id)
     now = utcnow()
     health.discord_status = "unreachable"
@@ -104,6 +105,7 @@ def record_discord_failure(user, error: str):
     health.discord_last_failure = now
     health.discord_last_error = error[:ERROR_TEXT_LIMIT]
     health.save()
+    return health.discord_failures
 
 
 @never_raise(default=False)
@@ -136,9 +138,9 @@ def record_esi_success(character, force: bool = False):
     health.save()
 
 
-@never_raise()
-def record_esi_failure(character, error: str):
-    """The refresh token of a character was rejected by the SSO."""
+@never_raise(default=1)
+def record_esi_failure(character, error: str) -> int:
+    """The refresh token of a character was rejected by the SSO. Returns the number of failures in a row."""
     health = _character_health(character)
     now = utcnow()
     health.user_id = str(character.user_id)
@@ -147,6 +149,7 @@ def record_esi_failure(character, error: str):
     health.esi_last_failure = now
     health.esi_last_error = error[:ERROR_TEXT_LIMIT]
     health.save()
+    return health.esi_failures
 
 
 @never_raise(default=0)

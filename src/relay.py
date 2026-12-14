@@ -3,11 +3,12 @@ import asyncio
 import collections
 import logging
 import os
-from datetime import datetime, time, timedelta, UTC
+import time as monotonic_time
+from datetime import datetime, time, timedelta, UTC, date
 from discord.ext import tasks
 
 import health
-from actions.esi import handle_auth_error, handle_structure_error, handle_notification_error
+from actions.esi import handle_auth_error, handle_structure_error, handle_notification_error, describe_exception
 from actions.esi import authenticate_character, TokenRejected, send_background_warning, callback_broken_warning
 from actions.notification import send_notification_message
 from actions.structure import send_structure_message
@@ -28,6 +29,9 @@ status_phase = -1
 
 DISCORD_PROBE_HOURS = float(os.getenv("DISCORD_PROBE_HOURS", "6"))
 
+# Day on which the skipped downtime was last logged, so it is logged once per downtime instead of once per run
+downtime_logged_on: date | None = None
+
 
 def is_server_downtime_now(extended=False):
     now_utc = datetime.now(UTC).time()
@@ -36,24 +40,71 @@ def is_server_downtime_now(extended=False):
     return time(11, 0) <= now_utc < time(11, 10)
 
 
+class RunStats:
+    """Outcome of one run of a polling loop. Single characters are only logged at debug level, the run as a whole
+    gets one summary line, which is a warning if ESI could not be reached or the loop can not keep up."""
+
+    def __init__(self, name: str, phase: int, interval: float):
+        self.name, self.phase, self.interval = name, phase, interval
+        self.started = monotonic_time.monotonic()
+        self.characters = self.ok = self.token_rejected = self.response_errors = self.unexpected = 0
+        self.connection_errors = collections.Counter()
+
+    def connection_error(self, character, exception: BaseException):
+        description = describe_exception(exception)
+        self.connection_errors[description] += 1
+        logger.debug(f"{self.name} got a connection error for {character}, skipping: {description}")
+
+    def log(self):
+        duration = monotonic_time.monotonic() - self.started
+        failed = sum(self.connection_errors.values())
+        message = (
+            f"{self.name} phase {self.phase}: {self.characters} characters, {self.ok} ok, "
+            f"{self.token_rejected} token rejected, {self.response_errors} ESI errors, "
+            f"{failed} connection errors, {self.unexpected} unexpected errors in {duration:.0f}s"
+        )
+        level = logging.DEBUG
+
+        if failed:
+            causes = ", ".join(f"{cause} x{count}" for cause, count in self.connection_errors.most_common(3))
+            message += f" (connection errors: {causes})"
+            # Connection errors around the downtime are expected
+            if not is_server_downtime_now(extended=True):
+                level = logging.WARNING
+
+        if duration > self.interval:
+            message += f". This is slower than the {self.interval:.0f}s interval, the loop is falling behind"
+            level = logging.WARNING
+
+        logger.log(level, message + ".")
+
+
 async def schedule_characters(action_lock, phase, total_phases):
     """Returns a subset of characters depending on the current phase, such that in total_phases
     all characters are used exactly once, and characters in the same corp are spread as evenly as possible."""
+    global downtime_logged_on
 
     try:
         if is_server_downtime_now():
-            logger.info("ESI is probably down (11:00–11:10 UTC). Skipping this run.")
+            today = datetime.now(UTC).date()
+            level = logging.INFO if downtime_logged_on != today else logging.DEBUG
+            downtime_logged_on = today
+            logger.log(level, "ESI is probably down (11:00–11:10 UTC). Skipping runs until then.")
             return
 
         async with action_lock:
             corporation_characters = collections.defaultdict(list)
-            for character in Character.select():
+            # Load the users together with the characters, so a user deleted during the run can not break logging
+            for character in Character.select(Character, User).join(User):
                 corporation_characters[character.corporation_id].append(character)
 
             # Now go through each corporation and run depending on the phase
             for corporation_id, characters in corporation_characters.items():
                 for i, character in enumerate(characters):
                     if phase == int(i / len(characters) * total_phases):
+                        # Characters can get deleted while the run is going on (revoked / abandoned)
+                        if not Character.select().where(Character.character_id == character.character_id).exists():
+                            continue
                         logger.debug(f"Scheduling Corporation: {corporation_id} Character: {character}.")
                         yield character
     except Exception as e:
@@ -67,12 +118,15 @@ async def notification_pings(action_lock, preston, bot):
     global notification_phase
     notification_phase = (notification_phase + 1) % NOTIFICATION_PHASES
     logger.debug(f"Running notification_pings in phase {notification_phase}.")
+    stats = RunStats("notification_pings", notification_phase, notification_pings.seconds)
 
     async for character in schedule_characters(action_lock, notification_phase, NOTIFICATION_PHASES):
+        stats.characters += 1
         try:
             try:
                 authed_preston = await authenticate_character(preston, character)
             except TokenRejected as exp:
+                stats.token_rejected += 1
                 await handle_auth_error(character, bot, character.user, preston, exp)
                 continue
             try:
@@ -81,29 +135,31 @@ async def notification_pings(action_lock, preston, bot):
                     character_id=character.character_id,
                 )
             except aiohttp.ClientResponseError as exp:
+                stats.response_errors += 1
                 await handle_notification_error(character, exp)
                 continue
         except aiohttp.ClientConnectionError as exp:
-            if not is_server_downtime_now(extended=True):
-                logger.warning(
-                    f"notification_pings information gathering got a ClientConnectionError"
-                    f" for {character}, skipping..."
-                )
+            stats.connection_error(character, exp)
         except Exception as e:
+            stats.unexpected += 1
             logger.error(
                 f"notification_pings information gathering got an unfamiliar exception for {character}: {e}.",
                 exc_info=True
             )
         else:
+            stats.ok += 1
             try:
                 for notification in reversed(response):
                     await send_notification_message(
                         notification, bot, character.user, authed_preston, identifier=str(character)
                     )
             except Exception as e:
+                stats.unexpected += 1
                 logger.error(
                     f"notification_pings information sending got an unfamiliar exception for {character}: {e}.",
                     exc_info=True)
+
+    stats.log()
 
 
 @tasks.loop(seconds=STATUS_CACHE_TIME // STATUS_PHASES + 1)
@@ -112,12 +168,15 @@ async def status_pings(action_lock, preston, bot):
     global status_phase
     status_phase = (status_phase + 1) % STATUS_PHASES
     logger.debug(f"Running status_pings in phase {status_phase}.")
+    stats = RunStats("status_pings", status_phase, status_pings.seconds)
 
     async for character in schedule_characters(action_lock, status_phase, STATUS_PHASES):
+        stats.characters += 1
         try:
             try:
                 authed_preston = await authenticate_character(preston, character)
             except TokenRejected as exp:
+                stats.token_rejected += 1
                 await handle_auth_error(character, bot, character.user, preston, exp)
                 continue
             try:
@@ -126,25 +185,27 @@ async def status_pings(action_lock, preston, bot):
                     corporation_id=character.corporation_id,
                 )
             except aiohttp.ClientResponseError as exp:
+                stats.response_errors += 1
                 await handle_structure_error(character, authed_preston, exp, bot=bot, user=character.user)
                 continue
         except aiohttp.ClientConnectionError as exp:
-            if not is_server_downtime_now(extended=True):
-                logger.warning(
-                    f"status_pings information gathering got a ClientConnectionError"
-                    f" for {character}, skipping..."
-                )
+            stats.connection_error(character, exp)
         except Exception as e:
+            stats.unexpected += 1
             logger.error(
                 f"status_pings information gathering got an unfamiliar exception for {character}: {e}.", exc_info=True
             )
         else:
+            stats.ok += 1
             try:
                 for structure in response:
                     await send_structure_message(structure, bot, character.user, identifier=str(character))
             except Exception as e:
-                logger.error(f"status_pings information sendinggot an unfamiliar exception for {character}: {e}.",
+                stats.unexpected += 1
+                logger.error(f"status_pings information sending got an unfamiliar exception for {character}: {e}.",
                              exc_info=True)
+
+    stats.log()
 
 
 @tasks.loop(hours=42)

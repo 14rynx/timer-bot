@@ -104,6 +104,12 @@ TLDR: Create an env file and fill it in with the CCP and Discord info, then run 
    `ABANDON_AFTER_ATTEMPTS` (default 100) attempts. On instances with at least 10 users (or characters), if more than half of them fail at once, timer-bot assumes a
    configuration problem or an outage and neither mails nor deletes anyone. `/unreachable` lists what is down for whom.
 
+   Logging: `LOG_LEVEL` (default `INFO`) sets timer-bot's own log level, `LIB_LOG_LEVEL` (default `WARNING`) the one of
+   discord.py, aiohttp and other libraries. At `INFO` the log only contains state changes (a token getting rejected for
+   the first time, a user becoming unreachable, deleted setups, used commands). Each polling run is summarized in
+   one line, which is a `WARNING` if ESI could not be reached or the loop is slower than its interval. `ERROR` and
+   `CRITICAL` mean something is wrong with the bot itself. Use `DEBUG` to see every single character and message.
+
 8. You can now invite the bot to your server and continue like the public instance.
    You should be able to get an invite link from the discord admin panel, or you can fill in the blank in this one
    ```

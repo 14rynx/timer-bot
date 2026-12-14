@@ -85,13 +85,15 @@ async def send_background_message(bot, user, message, identifier="<no identifier
         if not isinstance(e, DELIVERY_ERRORS):
             logger.warning(f"Sending DM to {user} failed with an unexpected exception: {e}", exc_info=True)
         error = f"callback channel: {describe_error(callback_error)}; DM: {describe_error(e)}"
+        failures = health.record_discord_failure(user, error)
         if not quiet:
-            logger.info(
-                f"Sending message to {user} failed ({error}).\n"
-                f"Recipient Identifier: {identifier}\n"
-                f"Message: {message}"
+            # Only the user becoming unreachable is news, the repetitions are visible in the health report
+            level = logging.INFO if failures <= 1 else logging.DEBUG
+            logger.log(
+                level,
+                f"Sending message to {user} failed ({failures}x in a row, identifier: {identifier}): {error}."
             )
-        health.record_discord_failure(user, error)
+            logger.debug(f"Undelivered message to {user}: {message!r}")
         return False
     else:
         health.record_discord_success(user, via_dm=True, error=f"callback channel: {describe_error(callback_error)}")

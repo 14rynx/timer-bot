@@ -96,8 +96,8 @@ async def webserver(bot, preston: Preston, mail_preston: Preston):
         try:
             authed_preston = await preston.authenticate(code)
         except Exception as e:
-            logger.error(e)
-            logger.warning("Failed to verify token")
+            # A user's login failed (e.g. reused or expired code), not a problem of the bot
+            logger.warning(f"Failed to verify token of a new login: {type(e).__name__}: {e}")
             return web.Response(text="Authentication failed!", status=403)
 
         # Get character data

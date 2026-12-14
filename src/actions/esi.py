@@ -22,6 +22,18 @@ sent_warnings = {}
 
 class TokenRejected(Exception):
     """The SSO no longer accepts the refresh token of a character (revoked, expired, character transferred, ...)."""
+    failures = 1  # How many times in a row the token was rejected, set by authenticate_character
+
+
+class SSOUnavailable(aiohttp.ClientConnectionError):
+    """The SSO answered with an error that is not about the token (404 / 5xx), e.g. during downtime.
+    A ClientConnectionError, so it is treated like any other outage."""
+
+
+def describe_exception(error: BaseException) -> str:
+    """Short one line description of an exception for log messages, e.g. 'ServerTimeoutError: Connection timeout'."""
+    text = str(error)
+    return f"{type(error).__name__}: {text}" if text else type(error).__name__
 
 
 # Access tokens are valid for ~20 minutes. They are kept in memory between polling cycles, so the SSO is only
@@ -55,6 +67,8 @@ async def refresh_preston(preston: Preston, refresh_token: str, cache_key: str |
         access_token_cache.pop(cache_key, None)
         if e.status in [400, 401]:
             raise TokenRejected(f"SSO rejected the refresh token: {e.status} {e.message}") from e
+        if e.status == 404 or e.status >= 500:
+            raise SSOUnavailable(f"SSO answered {e.status} {e.message}") from e
         raise
 
     if cache_key and authed_preston.access_token:
@@ -72,10 +86,15 @@ async def authenticate_character(preston: Preston, character: Character) -> Pres
     try:
         authed_preston = await refresh_preston(preston, character.token, cache_key=str(character.character_id))
     except TokenRejected as e:
-        health.record_esi_failure(character, str(e))
+        e.failures = health.record_esi_failure(character, str(e))
         raise
     health.record_esi_success(character)
     return authed_preston
+
+
+def warning_due(log_text: str) -> bool:
+    """Whether a background warning would actually be sent now, or is still muted from the last time."""
+    return sent_warnings.get(log_text, 0) <= datetime.now(tz=timezone.utc).timestamp()
 
 
 async def send_background_warning(bot, user, warning: tuple[str, str], quiet: bool = False):
@@ -84,7 +103,7 @@ async def send_background_warning(bot, user, warning: tuple[str, str], quiet: bo
 
     warning_text, log_text = warning
 
-    if log_text in sent_warnings and sent_warnings[log_text] > datetime.now(tz=timezone.utc).timestamp():
+    if not warning_due(log_text):
         logger.debug(f"Received warning {log_text}, waiting for next window at {sent_warnings[log_text]}")
         return True
     else:
@@ -236,7 +255,9 @@ def get_error_text(exception: aiohttp.ClientResponseError):
 async def handle_auth_error(character, bot, user, preston, exception: TokenRejected):
     """The token of a character got rejected: Warn the user and delete the character once the setup is abandoned,
     meaning the user can not be reached on discord either."""
-    logger.info(f"Token of {character} was rejected: {exception}")
+    # Only the first rejection is news, the following ones are visible in the health report / at debug level
+    level = logging.INFO if exception.failures <= 1 else logging.DEBUG
+    logger.log(level, f"Token of {character} was rejected ({exception.failures}x in a row): {exception}")
 
     await send_background_warning(bot, user, await esi_permission_warning(character, preston))
 
@@ -257,21 +278,32 @@ async def handle_auth_error(character, bot, user, preston, exception: TokenRejec
         )
         return
 
-    logger.error(
+    # Intended housekeeping, not an error of the bot
+    logger.info(
         f"{character} can not be reached on either side (ESI & Discord) after {attempts} attempts and will be deleted."
     )
     delete_character(character)
 
     if not user.characters.exists():
-        logger.error(f"{user} has no characters left and can not be reached on discord, deleting the user as well.")
+        logger.info(f"{user} has no characters left and can not be reached on discord, deleting the user as well.")
         delete_user(user)
 
 
 async def handle_structure_error(character, authed_preston, exception: aiohttp.ClientResponseError,
                                  bot=None, user=None, interaction=None):
     error_text = get_error_text(exception)
+    log_message = (
+        f"Structure fetch for {character} encountered ClientResponseError: "
+        f"status={getattr(exception, 'status', None)}, message={error_text}"
+    )
+    # Known problems of the user's setup are logged when the user gets warned about them (at most once a day),
+    # the repetitions in between only at debug level. Unknown errors are always worth a look.
+    level = logging.DEBUG
+
     if error_text == "Character does not have required role(s)":
         warning_text = await structure_permission_warning(character, authed_preston)
+        if warning_due(warning_text[1]):
+            level = logging.INFO
         if interaction is not None:
             await send_foreground_warning(interaction, warning_text)
         if bot is not None and user is not None:
@@ -294,6 +326,8 @@ async def handle_structure_error(character, authed_preston, exception: aiohttp.C
 
         if character.corporation_id == new_corporation:
             warning_text = await structure_corp_warning(character, authed_preston)
+            if warning_due(warning_text[1]):
+                level = logging.INFO
             if interaction is not None:
                 await send_foreground_warning(interaction, warning_text)
             if bot is not None and user is not None:
@@ -302,21 +336,22 @@ async def handle_structure_error(character, authed_preston, exception: aiohttp.C
             old_corporation = character.corporation_id
             character.corporation_id = new_corporation
             character.save()
+            level = logging.INFO
+            log_message += f" -> corporation changed from {old_corporation} to {new_corporation}, updated."
             if interaction is not None:
                 await interaction.followup.send(
                     f"Your character’s corporation ID `{old_corporation}` changed to `{new_corporation}`, which is now updated. Please retry the last command."
                 )
 
     else:
+        level = logging.WARNING
         warning_text = await structure_other_warning(character, authed_preston, error_text)
         if interaction is not None:
             await send_foreground_warning(interaction, warning_text)
         if bot is not None and user is not None:
             await send_background_warning(bot, user, warning_text)
 
-    logger.warning(
-        f"Structure fetch for {character} encountered ClientResponseError: status={getattr(exception, 'status', None)}, message={error_text}"
-    )
+    logger.log(level, log_message)
 
 
 async def handle_notification_error(character, exception: aiohttp.ClientResponseError):
