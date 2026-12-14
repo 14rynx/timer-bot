@@ -229,6 +229,20 @@ async def updated_channel_warning(user, channel):
     return warning_text, log_text
 
 
+async def unfixable_channel_warning(user, problem: str):
+    """The callback channel is broken and the channel the user is in can not be used instead either."""
+    warning_text = (
+        "### WARNING\n"
+        f"<@{user.user_id}>, timer-bot can no longer post in your callback channel ({problem}), "
+        "and it can not post in this channel either, so you will not get any notifications. "
+        "Give timer-bot the \"View Channel\" and \"Send Messages\" permissions in a channel and use `/callback` "
+        "there, then check it with `/dryrun`."
+    )
+
+    log_text = f"unfixable_channel_warning for {user}"
+    return warning_text, log_text
+
+
 async def callback_broken_warning(user, problem: str):
     """A warning that the callback channel was found to be broken by a background check."""
     warning_text = (

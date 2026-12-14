@@ -13,10 +13,11 @@ from preston import Preston
 
 import mailer
 from actions.esi import esi_permission_warning, channel_warning, handle_structure_error, updated_channel_warning
-from actions.esi import send_foreground_warning, authenticate_character, TokenRejected
+from actions.esi import send_foreground_warning, authenticate_character, TokenRejected, unfixable_channel_warning
+from actions.esi import describe_exception
 from actions.structure import structure_info_text
 from mailer import eve_mail_pings
-from messaging import send_background_message
+from messaging import send_background_message, check_callback_channel, can_post_in_interaction_channel
 from models import User, Challenge, Character, initialize_database, delete_character, delete_user
 from relay import notification_pings, status_pings, no_auth_pings, cleanup_old_notifications, discord_probes
 from webserver import webserver
@@ -68,7 +69,12 @@ mail_preston = Preston(
 
 # Setup Discord
 intent = discord.Intents.default()
-bot = commands.Bot(command_prefix='!', intents=intent)
+# timer-bot does not use voice, so don't warn about the missing voice libraries on every start
+discord.VoiceClient.warn_nacl = False
+discord.VoiceClient.warn_dave = False
+# Only slash commands are used. A text prefix like "!" would need the privileged message content intent and
+# discord.py warns about it on every start, mentioning the bot works without it.
+bot = commands.Bot(command_prefix=commands.when_mentioned, intents=intent)
 
 
 async def log_statistics():
@@ -210,7 +216,7 @@ async def callback(interaction: Interaction, channel: discord.TextChannel | None
     if user is None:
         # noinspection PyUnresolvedReferences
         await interaction.response.send_message(
-            "You are not a registered user. Use `!auth` to authorize some characters first."
+            "You are not a registered user. Use `/auth` to authorize some characters first."
         )
         return
 
@@ -229,21 +235,25 @@ async def callback(interaction: Interaction, channel: discord.TextChannel | None
 
 
 async def update_channel_if_broken(interaction, bot):
+    """If the callback channel of the user is broken, use the channel the user is in right now instead,
+    but only if timer-bot can actually post there."""
     user = User.get_or_none(user_id=str(interaction.user.id))
     if user is None:
         return
 
-    try:
-        await bot.fetch_channel(int(user.callback_channel_id))
-        return
-    except (discord.errors.Forbidden, discord.errors.NotFound, discord.errors.HTTPException,
-            discord.errors.InvalidData) as e:
-        logger.info(f"update_channel_if_broken() fixed channel for {user}, broken by {e}")
-    except Exception as e:
-        logger.warning(
-            f"update_channel_if_broken() channel broken in a different way than expected for user {user}: {e}",
-            exc_info=True)
+    works, problem = await check_callback_channel(bot, user)
+    if works is not False:
+        return  # Works, or can not be told without sending a message (DM channel, discord outage)
 
+    if not can_post_in_interaction_channel(interaction):
+        logger.info(
+            f"update_channel_if_broken() could not fix the channel for {user}: broken by {problem}, "
+            f"and timer-bot can not post in the current channel either."
+        )
+        await send_foreground_warning(interaction, await unfixable_channel_warning(user, problem))
+        return
+
+    logger.info(f"update_channel_if_broken() fixed channel for {user}, broken by {problem}")
     target_channel = interaction.channel
     user.callback_channel_id = str(target_channel.id)
     user.save()
@@ -369,8 +379,8 @@ async def info(interaction: Interaction):
             except TokenRejected:
                 await send_foreground_warning(interaction, await esi_permission_warning(character, base_preston))
                 continue
-            except aiohttp.ClientConnectionError:
-                logger.warning(f"/info could not reach the EVE SSO for {character}")
+            except aiohttp.ClientConnectionError as e:
+                logger.warning(f"/info could not reach the EVE SSO for {character}: {describe_exception(e)}")
                 await interaction.followup.send("Could not reach EVE Online, try again later.")
                 return
 
@@ -379,8 +389,8 @@ async def info(interaction: Interaction):
                     "GetCorporationsCorporationIdStructures",
                     corporation_id=character.corporation_id,
                 )
-            except (ConnectionError, aiohttp.ClientConnectionError):
-                logger.warning(f"/info got a network error got {character}")
+            except (ConnectionError, aiohttp.ClientConnectionError) as e:
+                logger.warning(f"/info got a network error for {character}: {describe_exception(e)}")
                 await interaction.followup.send("Network error with /info command, try again later")
                 return
             except aiohttp.ClientResponseError as exp:

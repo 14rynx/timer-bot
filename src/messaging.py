@@ -52,6 +52,18 @@ async def check_callback_channel(bot, user) -> tuple[bool | None, str | None]:
     return False, "timer-bot is missing the View Channel or Send Messages permission"
 
 
+def can_post_in_interaction_channel(interaction) -> bool:
+    """Whether timer-bot can post in the channel a slash command was used in. Slash commands work in channels
+    timer-bot can not see, so this has to be checked before using the channel for callbacks.
+    Uses the permissions discord sends along with every interaction, so no request is needed."""
+    channel = interaction.channel
+    if getattr(channel, "guild", None) is None:
+        return True  # DM with timer-bot
+    permissions = interaction.app_permissions
+    can_send = permissions.send_messages_in_threads if isinstance(channel, discord.Thread) else permissions.send_messages
+    return permissions.view_channel and can_send
+
+
 async def send_background_message(bot, user, message, identifier="<no identifier>", quiet=False):
     """Wrapper to send a message to a user, automatically handles not being able to reach user and fallback options.
     Returns true if successful
