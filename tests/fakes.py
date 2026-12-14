@@ -59,6 +59,17 @@ class FakeAuthedPreston:
     def __init__(self, parent, refresh_token):
         self.parent, self.refresh_token = parent, refresh_token
         self.access_token, self.access_expiration = None, None
+        self.closed = False
+        parent.created.append(self)
+
+    async def close(self):
+        self.closed = True
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_exc):
+        await self.close()
 
     async def _try_refresh_access_token(self):
         if self.access_token and time.time() <= self.access_expiration:
@@ -77,6 +88,11 @@ class FakePreston:
 
     def __init__(self, error=None, rotate=False):
         self.error, self.rotate, self.refreshes = error, rotate, 0
+        self.created = []  # Every authenticated preston handed out, to check their sessions get closed
+
+    @property
+    def unclosed(self):
+        return [p for p in self.created if not p.closed]
 
     async def authenticate_from_token(self, refresh_token):
         return FakeAuthedPreston(self, refresh_token)

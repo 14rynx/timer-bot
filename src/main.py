@@ -286,7 +286,8 @@ async def characters(interaction: Interaction):
                 )
                 continue
 
-            character_data = await authed_preston.whoami()
+            async with authed_preston:  # Closes its HTTP session
+                character_data = await authed_preston.whoami()
             character_names.append(f"- {character_data.get('character_name', 'Unknown')}")
 
     if not character_names:
@@ -384,26 +385,27 @@ async def info(interaction: Interaction):
                 await interaction.followup.send("Could not reach EVE Online, try again later.")
                 return
 
-            try:
-                structure_response = await authed_preston.get_op(
-                    "GetCorporationsCorporationIdStructures",
-                    corporation_id=character.corporation_id,
-                )
-            except (ConnectionError, aiohttp.ClientConnectionError) as e:
-                logger.warning(f"/info got a network error for {character}: {describe_exception(e)}")
-                await interaction.followup.send("Network error with /info command, try again later")
-                return
-            except aiohttp.ClientResponseError as exp:
-                await handle_structure_error(character, authed_preston, exp, interaction=interaction)
-                return
-            except Exception as e:
-                await interaction.followup.send(f"Got an unfamiliar error in /info command: {e}.")
-                logger.error(f"/info got an unfamiliar error with {character}: {e}.", exc_info=True)
-                return
-            else:
-                for structure in structure_response:
-                    structure_id = structure.get("structure_id")
-                    structures_info[structure_id] = structure_info_text(structure)
+            async with authed_preston:  # Closes its HTTP session, also on the returns below
+                try:
+                    structure_response = await authed_preston.get_op(
+                        "GetCorporationsCorporationIdStructures",
+                        corporation_id=character.corporation_id,
+                    )
+                except (ConnectionError, aiohttp.ClientConnectionError) as e:
+                    logger.warning(f"/info got a network error for {character}: {describe_exception(e)}")
+                    await interaction.followup.send("Network error with /info command, try again later")
+                    return
+                except aiohttp.ClientResponseError as exp:
+                    await handle_structure_error(character, authed_preston, exp, interaction=interaction)
+                    return
+                except Exception as e:
+                    await interaction.followup.send(f"Got an unfamiliar error in /info command: {e}.")
+                    logger.error(f"/info got an unfamiliar error with {character}: {e}.", exc_info=True)
+                    return
+                else:
+                    for structure in structure_response:
+                        structure_id = structure.get("structure_id")
+                        structures_info[structure_id] = structure_info_text(structure)
 
     if not structures_info:
         await interaction.followup.send("No structures found!\n")
@@ -469,6 +471,7 @@ async def debug(interaction: Interaction, character_id: int):
         await interaction.followup.send("Character not found in the database.", ephemeral=True)
         return
 
+    authed_preston = None
     try:
         authed_preston = await base_preston.authenticate_from_token(character.token)
         character_data = await authed_preston.whoami()
@@ -499,6 +502,9 @@ async def debug(interaction: Interaction, character_id: int):
         await interaction.followup.send(f"HTTPError: {exp.status} - {exp.message}", ephemeral=True)
     except Exception as e:
         await interaction.followup.send(f"Unhandled exception: {e}", ephemeral=True)
+    finally:
+        if authed_preston is not None:
+            await authed_preston.close()  # Every authenticated preston has its own HTTP session
 
 
 @bot.tree.command(

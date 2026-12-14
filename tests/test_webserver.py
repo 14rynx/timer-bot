@@ -17,6 +17,10 @@ def free_port() -> int:
 
 class AuthedMailer:
     refresh_token = "f" * 24
+    closed = False
+
+    async def close(self):
+        self.closed = True
 
     async def whoami(self):
         return {"character_id": "555", "character_name": "New Mailer", "scopes": mailer.MAIL_SCOPE}
@@ -26,8 +30,10 @@ def test_endpoints(monkeypatch):
     port = free_port()
     monkeypatch.setenv("CALLBACK_PORT", str(port))
 
+    authed = AuthedMailer()
+
     async def authenticate(_code):
-        return AuthedMailer()
+        return authed
 
     monkeypatch.setattr(main.mail_preston, "authenticate", authenticate)
 
@@ -58,6 +64,7 @@ def test_endpoints(monkeypatch):
             async with session.get(f"{base}/callback/?code=x&state={state}") as response:
                 assert response.status == 200, await response.text()
             assert mailer.get_mailer().character_name == "New Mailer"
+            assert authed.closed, "the session of the login has to be closed"
 
             async with session.get(f"{base}/callback/?code=x&state={state}") as response:
                 assert response.status == 403, "state is single use"

@@ -100,71 +100,74 @@ async def webserver(bot, preston: Preston, mail_preston: Preston):
             logger.warning(f"Failed to verify token of a new login: {type(e).__name__}: {e}")
             return web.Response(text="Authentication failed!", status=403)
 
-        # Get character data
-        character_data = await authed_preston.whoami()
-        character_id = character_data.get("character_id")
-        character_name = character_data.get("character_name")
-        if not character_id:
-            return web.Response(text="Authentication failed: Could not verify the character, try again.", status=502)
-
         try:
-            # Try fast affiliation API
-            corporation_id = (await preston.post_op(
-                'PostCharactersAffiliation',
-                path_data={},
-                post_data=[character_id]
-            ))[0].get("corporation_id")
-        except Exception as e:
-            # Fall back to slow character API
-            corporation_id = (await preston.get_op(
-                'GetCharactersCharacterId',
-                character_id=character_id
-            )).get("corporation_id")
+            # Get character data
+            character_data = await authed_preston.whoami()
+            character_id = character_data.get("character_id")
+            character_name = character_data.get("character_name")
+            if not character_id:
+                return web.Response(text="Authentication failed: Could not verify the character, try again.", status=502)
 
-        # Create / Update user and store refresh_token
-        user = User.get_or_none(user_id=challenge.user.user_id)
+            try:
+                # Try fast affiliation API
+                corporation_id = (await preston.post_op(
+                    'PostCharactersAffiliation',
+                    path_data={},
+                    post_data=[character_id]
+                ))[0].get("corporation_id")
+            except Exception as e:
+                # Fall back to slow character API
+                corporation_id = (await preston.get_op(
+                    'GetCharactersCharacterId',
+                    character_id=character_id
+                )).get("corporation_id")
 
-        if not user:
-            return web.Response(text=f"Error: User does not exist!", status=400)
+            # Create / Update user and store refresh_token
+            user = User.get_or_none(user_id=challenge.user.user_id)
 
-        # Look up by character only, so a character that was linked to a different discord user moves over
-        character, created = Character.get_or_create(
-            character_id=character_id,
-            defaults={"user": user, "token": authed_preston.refresh_token, "corporation_id": corporation_id}
-        )
-        if not created and character.user_id != user.user_id:
-            logger.info(f"Moving {character} to {user}.")
-        character.user = user
-        character.corporation_id = corporation_id
-        character.token = authed_preston.refresh_token
-        character.save()
-        reachability.record_esi_success(character, force=True)
+            if not user:
+                return web.Response(text=f"Error: User does not exist!", status=400)
 
-        # Mark old notifications as skipped
-        notifications = await authed_preston.get_op(
-            "GetCharactersCharacterIdNotifications",
-            character_id=character_id,
-        )
+            # Look up by character only, so a character that was linked to a different discord user moves over
+            character, created = Character.get_or_create(
+                character_id=character_id,
+                defaults={"user": user, "token": authed_preston.refresh_token, "corporation_id": corporation_id}
+            )
+            if not created and character.user_id != user.user_id:
+                logger.info(f"Moving {character} to {user}.")
+            character.user = user
+            character.corporation_id = corporation_id
+            character.token = authed_preston.refresh_token
+            character.save()
+            reachability.record_esi_success(character, force=True)
 
-        for notification in notifications:
-            if is_structure_notification(notification):
-                timestamp = dateutil.parser.isoparse(notification.get("timestamp"))
+            # Mark old notifications as skipped
+            notifications = await authed_preston.get_op(
+                "GetCharactersCharacterIdNotifications",
+                character_id=character_id,
+            )
 
-                if timestamp < datetime.now(timezone.utc) - timedelta(days=1):
-                    continue
+            for notification in notifications:
+                if is_structure_notification(notification):
+                    timestamp = dateutil.parser.isoparse(notification.get("timestamp"))
 
-                notification, created = Notification.get_or_create(
-                    notification_id=str(notification.get("notification_id")),
-                    timestamp=timestamp
-                )
-                notification.sent = True
-                notification.save()
+                    if timestamp < datetime.now(timezone.utc) - timedelta(days=1):
+                        continue
 
-        logger.info(f"Added character {character}.")
-        if created:
-            return web.Response(text=f"Successfully authenticated {character_name}!")
-        else:
-            return web.Response(text=f"Successfully re-authenticated {character_name}!")
+                    notification, created = Notification.get_or_create(
+                        notification_id=str(notification.get("notification_id")),
+                        timestamp=timestamp
+                    )
+                    notification.sent = True
+                    notification.save()
+
+            logger.info(f"Added character {character}.")
+            if created:
+                return web.Response(text=f"Successfully authenticated {character_name}!")
+            else:
+                return web.Response(text=f"Successfully re-authenticated {character_name}!")
+        finally:
+            await authed_preston.close()  # Every authenticated preston has its own HTTP session
 
     @routes.get('/unreachable')
     async def unreachable(request):
@@ -184,20 +187,23 @@ async def webserver(bot, preston: Preston, mail_preston: Preston):
             logger.warning(f"Failed to verify mailer token: {e}")
             return web.Response(text="Authentication failed!", status=403)
 
-        character_data = await authed_preston.whoami()
-        if not character_data.get("character_id"):
-            return web.Response(text="Authentication failed: Could not verify the character, try again.", status=502)
-        if not mailer.has_mail_scope(character_data):
-            return web.Response(
-                text=f"The token is missing the {mailer.MAIL_SCOPE} scope. "
-                     f"Add it to your application on developers.eveonline.com and run /mailer setup again.",
-                status=400,
-            )
+        try:
+            character_data = await authed_preston.whoami()
+            if not character_data.get("character_id"):
+                return web.Response(text="Authentication failed: Could not verify the character, try again.", status=502)
+            if not mailer.has_mail_scope(character_data):
+                return web.Response(
+                    text=f"The token is missing the {mailer.MAIL_SCOPE} scope. "
+                         f"Add it to your application on developers.eveonline.com and run /mailer setup again.",
+                    status=400,
+                )
 
-        mailer.set_mailer(character_data["character_id"], character_data.get("character_name"),
-                          authed_preston.refresh_token)
-        logger.info(f"Set up {character_data.get('character_name')} as mailer character.")
-        return web.Response(text=f"{character_data.get('character_name')} will now send EVE mails to unreachable users.")
+            mailer.set_mailer(character_data["character_id"], character_data.get("character_name"),
+                              authed_preston.refresh_token)
+            logger.info(f"Set up {character_data.get('character_name')} as mailer character.")
+            return web.Response(text=f"{character_data.get('character_name')} will now send EVE mails to unreachable users.")
+        finally:
+            await authed_preston.close()  # Every authenticated preston has its own HTTP session
 
     app = web.Application()
     app.add_routes(routes)

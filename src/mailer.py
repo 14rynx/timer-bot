@@ -90,17 +90,17 @@ async def send_eve_mail(mail_preston: Preston, recipient_ids: list[int], subject
     if mailer is None:
         raise RuntimeError("No mailer character set up.")
 
-    authed_preston = await refresh_preston(mail_preston, mailer.token, cache_key="mailer")
-    return await authed_preston.post_op(
-        "PostCharactersCharacterIdMail",
-        path_data={"character_id": mailer.character_id},
-        post_data={
-            "approved_cost": EVE_MAIL_APPROVED_COST,
-            "recipients": [{"recipient_id": int(r), "recipient_type": "character"} for r in recipient_ids[:50]],
-            "subject": subject[:1000],
-            "body": body[:10000],
-        },
-    )
+    async with await refresh_preston(mail_preston, mailer.token, cache_key="mailer") as authed_preston:
+        return await authed_preston.post_op(
+            "PostCharactersCharacterIdMail",
+            path_data={"character_id": mailer.character_id},
+            post_data={
+                "approved_cost": EVE_MAIL_APPROVED_COST,
+                "recipients": [{"recipient_id": int(r), "recipient_type": "character"} for r in recipient_ids[:50]],
+                "subject": subject[:1000],
+                "body": body[:10000],
+            },
+        )
 
 
 def unreachable_mail(user_health: UserHealth) -> tuple[str, str]:

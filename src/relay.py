@@ -122,42 +122,48 @@ async def notification_pings(action_lock, preston, bot):
 
     async for character in schedule_characters(action_lock, notification_phase, NOTIFICATION_PHASES):
         stats.characters += 1
+        authed_preston = None
         try:
             try:
-                authed_preston = await authenticate_character(preston, character)
-            except TokenRejected as exp:
-                stats.token_rejected += 1
-                await handle_auth_error(character, bot, character.user, preston, exp)
-                continue
-            try:
-                response = await authed_preston.get_op(
-                    "GetCharactersCharacterIdNotifications",
-                    character_id=character.character_id,
-                )
-            except aiohttp.ClientResponseError as exp:
-                stats.response_errors += 1
-                await handle_notification_error(character, exp)
-                continue
-        except aiohttp.ClientConnectionError as exp:
-            stats.connection_error(character, exp)
-        except Exception as e:
-            stats.unexpected += 1
-            logger.error(
-                f"notification_pings information gathering got an unfamiliar exception for {character}: {e}.",
-                exc_info=True
-            )
-        else:
-            stats.ok += 1
-            try:
-                for notification in reversed(response):
-                    await send_notification_message(
-                        notification, bot, character.user, authed_preston, identifier=str(character)
+                try:
+                    authed_preston = await authenticate_character(preston, character)
+                except TokenRejected as exp:
+                    stats.token_rejected += 1
+                    await handle_auth_error(character, bot, character.user, preston, exp)
+                    continue
+                try:
+                    response = await authed_preston.get_op(
+                        "GetCharactersCharacterIdNotifications",
+                        character_id=character.character_id,
                     )
+                except aiohttp.ClientResponseError as exp:
+                    stats.response_errors += 1
+                    await handle_notification_error(character, exp)
+                    continue
+            except aiohttp.ClientConnectionError as exp:
+                stats.connection_error(character, exp)
             except Exception as e:
                 stats.unexpected += 1
                 logger.error(
-                    f"notification_pings information sending got an unfamiliar exception for {character}: {e}.",
-                    exc_info=True)
+                    f"notification_pings information gathering got an unfamiliar exception for {character}: {e}.",
+                    exc_info=True
+                )
+            else:
+                stats.ok += 1
+                try:
+                    for notification in reversed(response):
+                        await send_notification_message(
+                            notification, bot, character.user, authed_preston, identifier=str(character)
+                        )
+                except Exception as e:
+                    stats.unexpected += 1
+                    logger.error(
+                        f"notification_pings information sending got an unfamiliar exception for {character}: {e}.",
+                        exc_info=True)
+        finally:
+            # Every authenticated preston has its own HTTP session
+            if authed_preston is not None:
+                await authed_preston.close()
 
     stats.log()
 
@@ -172,38 +178,44 @@ async def status_pings(action_lock, preston, bot):
 
     async for character in schedule_characters(action_lock, status_phase, STATUS_PHASES):
         stats.characters += 1
+        authed_preston = None
         try:
             try:
-                authed_preston = await authenticate_character(preston, character)
-            except TokenRejected as exp:
-                stats.token_rejected += 1
-                await handle_auth_error(character, bot, character.user, preston, exp)
-                continue
-            try:
-                response = await authed_preston.get_op(
-                    "GetCorporationsCorporationIdStructures",
-                    corporation_id=character.corporation_id,
-                )
-            except aiohttp.ClientResponseError as exp:
-                stats.response_errors += 1
-                await handle_structure_error(character, authed_preston, exp, bot=bot, user=character.user)
-                continue
-        except aiohttp.ClientConnectionError as exp:
-            stats.connection_error(character, exp)
-        except Exception as e:
-            stats.unexpected += 1
-            logger.error(
-                f"status_pings information gathering got an unfamiliar exception for {character}: {e}.", exc_info=True
-            )
-        else:
-            stats.ok += 1
-            try:
-                for structure in response:
-                    await send_structure_message(structure, bot, character.user, identifier=str(character))
+                try:
+                    authed_preston = await authenticate_character(preston, character)
+                except TokenRejected as exp:
+                    stats.token_rejected += 1
+                    await handle_auth_error(character, bot, character.user, preston, exp)
+                    continue
+                try:
+                    response = await authed_preston.get_op(
+                        "GetCorporationsCorporationIdStructures",
+                        corporation_id=character.corporation_id,
+                    )
+                except aiohttp.ClientResponseError as exp:
+                    stats.response_errors += 1
+                    await handle_structure_error(character, authed_preston, exp, bot=bot, user=character.user)
+                    continue
+            except aiohttp.ClientConnectionError as exp:
+                stats.connection_error(character, exp)
             except Exception as e:
                 stats.unexpected += 1
-                logger.error(f"status_pings information sending got an unfamiliar exception for {character}: {e}.",
-                             exc_info=True)
+                logger.error(
+                    f"status_pings information gathering got an unfamiliar exception for {character}: {e}.", exc_info=True
+                )
+            else:
+                stats.ok += 1
+                try:
+                    for structure in response:
+                        await send_structure_message(structure, bot, character.user, identifier=str(character))
+                except Exception as e:
+                    stats.unexpected += 1
+                    logger.error(f"status_pings information sending got an unfamiliar exception for {character}: {e}.",
+                                 exc_info=True)
+        finally:
+            # Every authenticated preston has its own HTTP session
+            if authed_preston is not None:
+                await authed_preston.close()
 
     stats.log()
 

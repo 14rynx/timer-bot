@@ -51,6 +51,9 @@ async def refresh_preston(preston: Preston, refresh_token: str, cache_key: str |
     Preston would otherwise refresh lazily on the first request, which made a rejected token indistinguishable
     from an error of the endpoint that was called. Refreshing here surfaces it as TokenRejected.
     Outages (aiohttp.ClientConnectionError) and other errors are passed through, they are not the user's fault.
+
+    The returned preston has its own HTTP session: close it with `await authed_preston.close()` (or `async with`)
+    once done, otherwise the session is only closed whenever the garbage collector gets to it.
     """
     try:
         authed_preston = await preston.authenticate_from_token(refresh_token)
@@ -62,13 +65,17 @@ async def refresh_preston(preston: Preston, refresh_token: str, cache_key: str |
         authed_preston.access_token, authed_preston.access_expiration = cached[1], cached[2]
 
     try:
-        await authed_preston._try_refresh_access_token()  # No-op while the access token is still valid
-    except aiohttp.ClientResponseError as e:
-        access_token_cache.pop(cache_key, None)
-        if e.status in [400, 401]:
-            raise TokenRejected(f"SSO rejected the refresh token: {e.status} {e.message}") from e
-        if e.status == 404 or e.status >= 500:
-            raise SSOUnavailable(f"SSO answered {e.status} {e.message}") from e
+        try:
+            await authed_preston._try_refresh_access_token()  # No-op while the access token is still valid
+        except aiohttp.ClientResponseError as e:
+            access_token_cache.pop(cache_key, None)
+            if e.status in [400, 401]:
+                raise TokenRejected(f"SSO rejected the refresh token: {e.status} {e.message}") from e
+            if e.status == 404 or e.status >= 500:
+                raise SSOUnavailable(f"SSO answered {e.status} {e.message}") from e
+            raise
+    except BaseException:
+        await authed_preston.close()  # The caller never gets this preston, so it has to be closed here
         raise
 
     if cache_key and authed_preston.access_token:
