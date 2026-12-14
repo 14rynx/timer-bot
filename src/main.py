@@ -109,6 +109,34 @@ def command_error_handler(func):
     return wrapper
 
 
+@bot.tree.error
+async def on_app_command_error(interaction: Interaction, error: app_commands.AppCommandError):
+    """Errors that happen before a command runs (e.g. converting its arguments), so command_error_handler can not
+    catch them. Without this, discord.py only logs them and the user gets no answer at all."""
+    command = interaction.command.name if interaction.command else "unknown"
+
+    if isinstance(error, app_commands.TransformerError) and error.type == discord.AppCommandOptionType.channel:
+        # discord.py can only resolve channels timer-bot can see, so this is a permission problem of the user's server
+        logger.info(f"{interaction.user.name} used /{command} with a channel timer-bot can not see: {error.value}")
+        message = (
+            f"timer-bot can not see the channel {getattr(error.value, 'mention', error.value)}. Give timer-bot the "
+            "\"View Channel\" and \"Send Messages\" permissions there, or use a different channel."
+        )
+    else:
+        logger.error(f"Error in /{command} command before it ran: {error}", exc_info=error)
+        message = "Something went wrong with this command, please try again later."
+
+    try:
+        # noinspection PyUnresolvedReferences
+        if interaction.response.is_done():
+            await interaction.followup.send(message, ephemeral=True)
+        else:
+            # noinspection PyUnresolvedReferences
+            await interaction.response.send_message(message, ephemeral=True)
+    except discord.HTTPException as e:
+        logger.info(f"Could not tell {interaction.user.name} about the error in /{command}: {e}")
+
+
 def is_admin(interaction: Interaction) -> bool:
     return int(interaction.user.id) == int(os.environ["ADMIN"])
 
@@ -191,9 +219,10 @@ async def callback(interaction: Interaction, channel: discord.TextChannel | None
     user.save()
 
     if isinstance(target_channel, discord.DMChannel):
-        await send_foreground_warning(interaction, await channel_warning(user))
+        # The response has to come first, followups only work after an interaction was responded to
         # noinspection PyUnresolvedReferences
         await interaction.response.send_message(f"Set this DM-channel as callback for notifications.")
+        await send_foreground_warning(interaction, await channel_warning(user))
     else:
         # noinspection PyUnresolvedReferences
         await interaction.response.send_message(f"Set {target_channel.mention} as callback for notifications.")

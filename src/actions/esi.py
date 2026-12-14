@@ -217,10 +217,12 @@ async def channel_warning(user):
 
 async def updated_channel_warning(user, channel):
     """A warning that the channel might not be reachable anymore"""
+    # DM channels have no mention
+    location = f"the channel {channel.mention}" if hasattr(channel, "mention") else "this DM channel"
     warning_text = (
         "### WARNING\n"
-        f"<@{user.user_id}>, the channel you were using for timer-bot callbacks was no longer reachable,"
-        f"so the channel {channel.mention} is now used instead. Use /callback to set up a different channel."
+        f"<@{user.user_id}>, the channel you were using for timer-bot callbacks was no longer reachable, "
+        f"so {location} is now used instead. Use /callback to set up a different channel."
     )
 
     log_text = f"updated_channel_warning for {user}"
