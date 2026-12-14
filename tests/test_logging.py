@@ -18,7 +18,7 @@ def sso_error(status, message="Bad Request"):
     return aiohttp.ClientResponseError(request, (), status=status, message=message)
 
 
-def make_character(character_id="9001", user_id="200", corporation_id="1"):
+def make_character(character_id="9001", user_id="200", corporation_id="12"):  # Multiple of 12: phase 0
     user, _ = User.get_or_create(user_id=user_id, defaults={"callback_channel_id": "1"})
     return Character.create(character_id=character_id, corporation_id=corporation_id, user=user, token="a" * 24)
 
@@ -42,7 +42,7 @@ def run_notification_pings(preston):
 def test_connection_errors_are_summarized_per_run(caplog, no_downtime):
     caplog.set_level(logging.DEBUG, logger="discord.timer")
     make_character("9001")
-    make_character("9002", user_id="201", corporation_id="2")
+    make_character("9002", user_id="201", corporation_id="24")
 
     run_notification_pings(FakePreston(error=aiohttp.ServerTimeoutError("Connection timeout")))
 

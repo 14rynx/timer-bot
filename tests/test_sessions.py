@@ -25,8 +25,8 @@ def no_downtime(monkeypatch):
 def make_characters(count):
     for i in range(count):
         user, _ = User.get_or_create(user_id=str(200 + i), defaults={"callback_channel_id": "1"})
-        # One corporation each, so all of them are in the first phase
-        Character.create(character_id=str(9000 + i), corporation_id=str(i), user=user, token="a" * 24)
+        # One corporation each, multiples of 12 so all of them run in phase 0
+        Character.create(character_id=str(9000 + i), corporation_id=str(12 * (i + 1)), user=user, token="a" * 24)
 
 
 class ESIPreston(FakePreston):

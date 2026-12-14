@@ -4,6 +4,7 @@ import collections
 import logging
 import os
 import time as monotonic_time
+import zlib
 from datetime import datetime, time, timedelta, UTC, date
 from discord.ext import tasks
 
@@ -79,6 +80,15 @@ class RunStats:
         logger.log(level, message + ".")
 
 
+def phase_offset(corporation_id, total_phases: int) -> int:
+    """Stable per corporation shift of its phases. Without it the first character of every corporation would run
+    in phase 0, and as most corporations have only one character, phase 0 would get almost all of them."""
+    try:
+        return int(corporation_id) % total_phases
+    except (TypeError, ValueError):
+        return zlib.crc32(str(corporation_id).encode()) % total_phases
+
+
 async def schedule_characters(action_lock, phase, total_phases):
     """Returns a subset of characters depending on the current phase, such that in total_phases
     all characters are used exactly once, and characters in the same corp are spread as evenly as possible."""
@@ -100,8 +110,9 @@ async def schedule_characters(action_lock, phase, total_phases):
 
             # Now go through each corporation and run depending on the phase
             for corporation_id, characters in corporation_characters.items():
+                offset = phase_offset(corporation_id, total_phases)
                 for i, character in enumerate(characters):
-                    if phase == int(i / len(characters) * total_phases):
+                    if phase == (int(i / len(characters) * total_phases) + offset) % total_phases:
                         # Characters can get deleted while the run is going on (revoked / abandoned)
                         if not Character.select().where(Character.character_id == character.character_id).exists():
                             continue

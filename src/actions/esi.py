@@ -175,20 +175,29 @@ async def structure_permission_warning(character: Character, authed_preston: Pre
     return warning_text, log_text
 
 
-async def structure_corp_warning(character: Character, authed_preston: Preston):
-    """A warning to users who have changed corp."""
+NPC_CORPORATIONS = range(1_000_000, 2_000_000)
+
+
+def is_npc_corporation(corporation_id) -> bool:
+    try:
+        return int(corporation_id) in NPC_CORPORATIONS
+    except (TypeError, ValueError):
+        return False
+
+
+async def structure_npc_corp_warning(character: Character, authed_preston: Preston):
+    """A warning to users whose character is in an NPC corporation, which has no structures to watch."""
     character_name = (await authed_preston.whoami()).get("character_name")
 
     warning_text = (
         "### WARNING\n"
-        f"<@{character.user.user_id}>, the following character has changed corporation and can thus no "
-        f"longer see structure info of the old corporation: {character_name}.\n"
+        f"<@{character.user.user_id}>, the following character is in an NPC corporation and can thus not see "
+        f"any structure info: {character_name}.\n"
         f"- If you to not intend to use this character, remove him with `/revoke {character_name}`.\n"
-        "- If you want to use this character again with the new corporation, `/auth` again.\n"
-        "- If you want to use this character again with the old corporation, re-join the old corporation in-game."
+        "- If the character left your corporation, re-join it in-game, timer-bot picks up the change by itself."
     )
 
-    log_text = f"structure_corp_warning for {character}"
+    log_text = f"structure_npc_corp_warning for {character}"
 
     return warning_text, log_text
 
@@ -323,14 +332,17 @@ async def handle_structure_error(character, authed_preston, exception: aiohttp.C
     # the repetitions in between only at debug level. Unknown errors are always worth a look.
     level = logging.DEBUG
 
-    if error_text == "Character does not have required role(s)":
-        warning_text = await structure_permission_warning(character, authed_preston)
+    async def warn(warning_text):
+        nonlocal level
         if warning_due(warning_text[1]):
             level = logging.INFO
         if interaction is not None:
             await send_foreground_warning(interaction, warning_text)
         if bot is not None and user is not None:
             await send_background_warning(bot, user, warning_text)
+
+    if error_text == "Character does not have required role(s)":
+        await warn(await structure_permission_warning(character, authed_preston))
 
     elif error_text in ["Character is not in the corporation", "Forbidden"]:
         try:
@@ -347,17 +359,20 @@ async def handle_structure_error(character, authed_preston, exception: aiohttp.C
                 character_id=character.character_id
             )).get("corporation_id")
 
-        if character.corporation_id == new_corporation:
-            warning_text = await structure_corp_warning(character, authed_preston)
-            if warning_due(warning_text[1]):
-                level = logging.INFO
-            if interaction is not None:
-                await send_foreground_warning(interaction, warning_text)
-            if bot is not None and user is not None:
-                await send_background_warning(bot, user, warning_text)
+        # ESI returns the id as a number, the database stores it as a string
+        if str(character.corporation_id) == str(new_corporation):
+            # Still in the same corporation, so the character just can not see its structures. ESI only tells why
+            # in the response body, which aiohttp does not keep ("Forbidden" is the HTTP reason), so tell from
+            # the corporation: NPC corporations have no structures, otherwise the character is missing the role.
+            if is_npc_corporation(new_corporation):
+                log_message += " -> character is in an NPC corporation."
+                await warn(await structure_npc_corp_warning(character, authed_preston))
+            else:
+                log_message += " -> character is missing the Station Manager role."
+                await warn(await structure_permission_warning(character, authed_preston))
         else:
             old_corporation = character.corporation_id
-            character.corporation_id = new_corporation
+            character.corporation_id = str(new_corporation)
             character.save()
             level = logging.INFO
             log_message += f" -> corporation changed from {old_corporation} to {new_corporation}, updated."
@@ -367,12 +382,8 @@ async def handle_structure_error(character, authed_preston, exception: aiohttp.C
                 )
 
     else:
-        level = logging.WARNING
-        warning_text = await structure_other_warning(character, authed_preston, error_text)
-        if interaction is not None:
-            await send_foreground_warning(interaction, warning_text)
-        if bot is not None and user is not None:
-            await send_background_warning(bot, user, warning_text)
+        await warn(await structure_other_warning(character, authed_preston, error_text))
+        level = logging.WARNING  # Unknown errors are always worth a look
 
     logger.log(level, log_message)
 
